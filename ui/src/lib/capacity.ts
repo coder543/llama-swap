@@ -1,8 +1,8 @@
 import type { Model } from "./types";
 import { activeLocalModels } from "./modelUtils";
 
-export function formatReservation(gigabytes: number): string {
-  return `${gigabytes.toLocaleString(undefined, { maximumFractionDigits: 1 })} GB`;
+export function formatReservation(gigabytes: number, binary = false): string {
+  return `${gigabytes.toLocaleString(undefined, { maximumFractionDigits: 1 })} ${binary ? "GiB" : "GB"}`;
 }
 
 // Stable across state updates, ordering, page changes and browser sessions.

@@ -108,3 +108,8 @@ type ModelCapabilitiesChangedEvent struct {
 func (e ModelCapabilitiesChangedEvent) Type() uint32 {
 	return ModelCapabilitiesChangedEventID
 }
+
+// CapacityChangedEvent refreshes the live memory budget and model reservations.
+type CapacityChangedEvent struct{}
+
+func (CapacityChangedEvent) Type() uint32 { return 0x0B }

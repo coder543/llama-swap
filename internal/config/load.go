@@ -60,6 +60,12 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 		config.Models[modelID] = modelConfig
 	}
 
+	if d := config.GGUFDiscovery; d != nil {
+		if err := d.addModels(&config, macroConfig.nextPort); err != nil {
+			return Config{}, fmt.Errorf("ggufDiscovery: %w", err)
+		}
+	}
+
 	if config.HealthCheckTimeout < 15 {
 		config.HealthCheckTimeout = 15
 	}

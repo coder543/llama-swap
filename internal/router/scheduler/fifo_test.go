@@ -1077,3 +1077,24 @@ func TestFIFO_ConcurrencyLimit_CancelledQueuedWaiterReleasesReservation(t *testi
 		t.Fatalf("queue len=%d want 2 after cancel and retry", got)
 	}
 }
+
+func TestFIFO_UnloadedSwapCompletionRetriesBlockedWaiter(t *testing.T) {
+	eff := newFakeEffects()
+	eff.states["a"] = process.StateStopped
+	eff.states["b"] = process.StateStopped
+	planner := &stubPlanner{blocked: map[string]bool{"b": true}}
+	s := newFIFO(planner, eff)
+	s.OnRequest(req("a"))
+	s.OnRequest(req("b"))
+	s.OnUnload([]string{"a"}, time.Second)
+	requireStarts := func(want int) {
+		t.Helper()
+		if got := eff.startsFor("b"); got != want {
+			t.Fatalf("b starts = %d, want %d", got, want)
+		}
+	}
+	requireStarts(0)
+	planner.blocked["b"] = false
+	s.OnSwapDone(SwapDone{ModelID: "a", Err: context.Canceled, ReleasedReservation: true})
+	requireStarts(1)
+}

@@ -335,6 +335,15 @@ selectors:
 # - model settings have default values that are used if they are not defined here
 # - the model's ID is available in the ${MODEL_ID} macro, also available in macros defined above
 # - below are examples of the all the settings a model can have
+# Optional offline GGUF discovery. Set cacheDir to the Hugging Face hub
+# containing models--*/snapshots/. Rescans on startup and config reload.
+# ggufDiscovery:
+#   cacheDir: /path/to/huggingface/hub
+#   server: /path/to/llama-server
+#   args: [--parallel, "1", --fit-ctx, "16384"]
+#   presets: [/path/to/models.ini]
+#   memory: 12  # required only with a static capacity matrix
+
 models:
   # keys are the model names used in API requests
   "gpt-oss-120b":
@@ -752,8 +761,10 @@ routing:
       # Private capacity mode is an alternative to the set expressions below:
       # matrix:
       #   capacity: 128
+      #   dynamicMemory: true  # Apple Silicon only, capacity sizes the shared pool in GiB
+      #   systemReserveMiB: 1024
       #   strategy: cost # cost (default) or lru
-      # Set a positive memory reservation in GB on EVERY model; capacity is GB too.
+      # Static capacity requires a positive memory on each model. Dynamic capacity probes llama-server; optional hints allow other runtimes to share the pool.
       # The UI shows reservations, not measured system/GPU memory usage.
       # Optional model evictCost overrides memory as its eviction cost.
       # Do not combine capacity with sets, vars, or evict_costs.

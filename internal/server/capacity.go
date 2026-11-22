@@ -12,3 +12,12 @@ func (s *Server) capacityTotal() int {
 	}
 	return matrix.Capacity
 }
+
+func (s *Server) metalCapacity() (float64, map[string]float64, map[string]float64) {
+	if local, ok := s.local.(interface {
+		MetalCapacity() (float64, map[string]float64, map[string]float64)
+	}); ok {
+		return local.MetalCapacity()
+	}
+	return 0, nil, nil
+}

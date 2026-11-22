@@ -53,7 +53,7 @@ export const capabilityBadgeClass: Record<string, string> = {
 // capability in canonical order (mirroring the Details tab tag set), with the
 // context window last so it sits on the right of the group.
 export function listCapabilityBadges(
-  model: Pick<Model, "capabilities" | "context_length" | "memory">,
+  model: Pick<Model, "capabilities" | "context_length" | "memory" | "reservationGiB">,
 ): CapabilityBadge[] {
   const badges: CapabilityBadge[] = [];
 
@@ -69,7 +69,7 @@ export function listCapabilityBadges(
     badges.push({ key: "context", label: formatContextLength(ctx) });
   }
   if (model.memory !== undefined && Number.isFinite(model.memory) && model.memory > 0) {
-    badges.push({ key: "memory", label: `${formatReservation(model.memory)} reserved` });
+    badges.push({ key: "memory", label: `${formatReservation(model.memory, model.reservationGiB !== undefined)} reserved` });
   }
 
   return badges;

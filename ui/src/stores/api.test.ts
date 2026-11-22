@@ -4,6 +4,7 @@ import {
   activeProfile,
   activityRevision,
   capacityTotal,
+  dynamicCapacity,
   enableAPIEvents,
   fetchPlaygroundModels,
   fetchProfiles,
@@ -28,6 +29,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   models.set([]);
   capacityTotal.set(0);
+  dynamicCapacity.set(false);
   playgroundModels.set([]);
   profiles.set([]);
   activeProfile.set(null);
@@ -87,6 +89,18 @@ describe("api store event handling", () => {
     expect(get(capacityTotal)).toBe(0);
     handleAPIEventMessage(JSON.stringify({ type: "capacity", data: JSON.stringify({ total: 0 }) }));
     expect(get(capacityTotal)).toBe(0);
+  });
+
+  it("updates dynamic reservations and resident memory without a model state change", () => {
+    handleAPIEventMessage(JSON.stringify({ type: "modelStatus", data: JSON.stringify([
+      { id: "small", state: "ready", memory: 3 },
+    ]) }));
+    handleAPIEventMessage(JSON.stringify({ type: "capacity", data: JSON.stringify({
+      total: 48.5, dynamic: true, reservations: { small: 6.8 }, resident: { small: 4.5 },
+    }) }));
+    expect(get(capacityTotal)).toBe(48.5);
+    expect(get(dynamicCapacity)).toBe(true);
+    expect(get(models)[0]).toMatchObject({ state: "ready", memory: 6.8, residentGiB: 4.5 });
   });
 
   it("preserves per-model reservations and alphabetical order through state changes", () => {

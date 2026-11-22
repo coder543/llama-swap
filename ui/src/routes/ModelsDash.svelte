@@ -4,7 +4,7 @@
   import { link } from "svelte-spa-router";
   import {
     activeProfile,
-    capacityTotal,
+    capacityTotal, dynamicCapacity,
     fetchPlaygroundModels,
     models,
     profiles,
@@ -195,7 +195,7 @@
       </div>
     </Card.Header>
     <Card.Content class="p-0">
-      {#if $capacityTotal > 0}
+      {#if $capacityTotal > 0 || $dynamicCapacity}
         <div class="border-b px-4 py-3">
           <CapacityUsage showFooter={false} />
         </div>

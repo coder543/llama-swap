@@ -37,6 +37,7 @@ type baseRouter struct {
 	processes map[string]process.Process
 	logger    *logmon.Monitor
 	schedule  scheduler.Scheduler
+	metal     *metalCapacity
 
 	// shutdownCtx governs the request machinery: cancelling it tells grant()
 	// and ServeHTTP to stop granting and reject callers. It is deliberately
@@ -133,6 +134,13 @@ func (b *baseRouter) run() {
 			b.notifyProcessed()
 
 		case ev := <-b.swapDoneCh:
+			if m := b.metal; m != nil {
+				m.mu.Lock()
+				if m.loading == ev.ModelID {
+					m.loading = ""
+				}
+				m.mu.Unlock()
+			}
 			b.schedule.OnSwapDone(ev)
 			b.notifyProcessed()
 
@@ -262,6 +270,9 @@ func (b *baseRouter) doSwap(modelID string, toStop []string) {
 	// the same decision inside the process, where the state is owned.
 	target := b.processes[modelID]
 	err := target.EnsureReady(b.shutdownCtx, timeout)
+	if b.metal != nil {
+		b.metal.finish(modelID, err == nil)
+	}
 	if err != nil && b.shutdownCtx.Err() == nil {
 		// Quiet during shutdown: every in-flight swap fails at once there, and
 		// that is expected rather than worth a warning per model.
@@ -269,7 +280,7 @@ func (b *baseRouter) doSwap(modelID string, toStop []string) {
 	}
 
 	select {
-	case b.swapDoneCh <- scheduler.SwapDone{ModelID: modelID, Err: err}:
+	case b.swapDoneCh <- scheduler.SwapDone{ModelID: modelID, Err: err, ReleasedReservation: b.metal != nil}:
 	case <-b.shutdownCtx.Done():
 	}
 }
@@ -494,6 +505,12 @@ func (b *baseRouter) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	if b.metal != nil && b.processes[data.ModelID] != nil && b.processes[data.ModelID].State() != process.StateReady {
+		if err := b.metal.profile(req.Context(), b.shutdownCtx, data.ModelID); err != nil {
+			swaputil.SendError(w, req, err)
+			return
+		}
+	}
 	hr := scheduler.HandlerReq{
 		Model: data.ModelID,
 		Ctx:   req.Context(),

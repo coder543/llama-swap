@@ -1,7 +1,7 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import type { ActivityLogEntry, ActivityStatsData } from "../lib/types";
-  import { activityRevision, capacityTotal, getActivity, getActivityStats, inflightRequestEntries } from "../stores/api";
+  import { activityRevision, capacityTotal, dynamicCapacity, getActivity, getActivityStats, inflightRequestEntries } from "../stores/api";
   import { connectionState } from "../stores/theme";
   import { persistentStore } from "../stores/persistent";
   import {
@@ -129,7 +129,7 @@
     <ActivityStats {stats} />
   </div>
 
-  {#if $capacityTotal > 0}
+  {#if $capacityTotal > 0 || $dynamicCapacity}
     <div class="mb-4 rounded-xl border bg-card px-4 py-3">
       <CapacityUsage />
     </div>

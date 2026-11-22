@@ -74,7 +74,10 @@
               {/if}
               <span class="text-xs uppercase tracking-wide">{model.state}</span>
               {#if model.memory && model.memory > 0}
-                <span class="text-xs" title="Configured memory reservation, not measured usage">{formatReservation(model.memory)} reservation</span>
+                <span class="text-xs" title="Memory reserved by the scheduler">{formatReservation(model.memory, model.reservationGiB !== undefined)} reservation</span>
+              {/if}
+              {#if model.residentGiB !== undefined}
+                <span class="text-xs">{formatReservation(model.residentGiB, true)} resident</span>
               {/if}
               {#if percent !== undefined}
                 <span class="text-xs tabular-nums" title={estimated ? "Estimated from recent successful starts" : undefined}>{estimated ? "~" : ""}{percent}%</span>

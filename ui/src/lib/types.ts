@@ -34,6 +34,8 @@ export interface Model {
   context_length?: number;
   // Configured capacity reservation, displayed as GB; not measured usage.
   memory?: number;
+  reservationGiB?: number;
+  residentGiB?: number;
   // when the model last became ready (RFC 3339); only set while ready
   readySince?: string;
   // how long the model had been ready when the server sent this (ms)

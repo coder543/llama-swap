@@ -1,0 +1,179 @@
+package router
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/mostlygeek/llama-swap/internal/config"
+	"github.com/mostlygeek/llama-swap/internal/logmon"
+	"github.com/mostlygeek/llama-swap/internal/process"
+	"github.com/mostlygeek/llama-swap/internal/router/scheduler"
+	"github.com/mostlygeek/llama-swap/internal/swaputil"
+	"github.com/stretchr/testify/require"
+)
+
+func TestMetalCapacity_AddBackAndExternalPressure(t *testing.T) {
+	p := newFakeProcess("a")
+	p.markReady()
+	// A has allocated 20 GiB, with a 24 GiB reservation. The initial
+	// desktop used 2 GiB on Metal and 4 GiB of wired RAM.
+	m := metalCapacity{baseline: metalSample{used: 2048, wired: 4096}, ceiling: 60 * 1024, reserve: 1024,
+		processes: map[string]process.Process{"a": p}, minimum: map[string]int{"a": 4096},
+		loads: map[string]metalLoad{"a": {gpu: 20 * 1024, host: 20 * 1024, reservation: 24 * 1024}}}
+	for _, tc := range []struct {
+		name                               string
+		available, wired, allocated, total int
+	}{
+		{"managed load", 28, 24, 22, 47},
+		{"mapped weights become reclaimable", 40, 12, 22, 47},
+		{"outside app allocates 5 GiB", 23, 24, 22, 42},
+		{"external GPU drives Metal constraint", 24, 58, 49, 31},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			budget := m.budgetLocked(metalSample{limit: 60 * 1024, used: tc.allocated * 1024, available: tc.available * 1024, wired: tc.wired * 1024})
+			require.Equal(t, tc.total*1024, budget.shared)
+			require.Equal(t, 24*1024, budget.weights["a"])
+		})
+	}
+}
+
+func TestMetalCapacity_RestartAndExclusiveReclaim(t *testing.T) {
+	a, b := newFakeProcess("a"), newFakeProcess("b")
+	a.markReady()
+	m := metalCapacity{readSample: func() (metalSample, error) {
+		return metalSample{limit: 60000, used: 20000, available: 20000, elastic: 42000, wired: 24000}, nil
+	},
+		ceiling: 60000, baseline: metalSample{wired: 4000}, physicalMinimum: map[string]metalNeed{"b": {host: 45000, gpu: 45000}},
+		minimum: map[string]int{"a": 20000, "b": 45000}, loads: map[string]metalLoad{"a": {host: 20000, gpu: 20000, reservation: 20000}},
+		processes: map[string]process.Process{"a": a, "b": b}}
+	p := capacitySwapper{solver: newCapacitySolver(60, nil, nil, capacityEvictionLRU), dynamic: &m}
+	st := scheduler.PlanningState{Running: []string{"a"}}
+	m.physicalMinimum["b"] = metalNeed{host: 45000, gpu: 65000}
+	refused := p.EvictionFor("b", st)
+	require.ErrorIs(t, refused.Err, swaputil.ErrInsufficientMemory)
+	require.Empty(t, refused.Evict)
+	m.physicalMinimum["b"] = metalNeed{host: 45000, gpu: 45000}
+	require.Equal(t, []string{"a"}, p.EvictionFor("b", st).Evict)
+	st.Protected = map[string]struct{}{"a": {}}
+	require.True(t, p.EvictionFor("b", st).Blocked)
+	a.setState(process.StateStopped)
+	b.setState(process.StateStarting)
+	m.loads["b"] = metalLoad{host: 32000, gpu: 32000, reservation: 45000}
+	_, free, err := m.launchBudget("b")
+	require.NoError(t, err)
+	require.Equal(t, 20000, free.shared)
+	require.Equal(t, 40000, free.physical.gpu)
+	require.NotContains(t, m.loads, "b")
+	require.Error(t, p.EvictionFor("b", scheduler.PlanningState{}).Err)
+}
+
+func TestMetalCapacity_FixedContextAndPageableWeights(t *testing.T) {
+	require.True(t, pageableWeights([]string{"server", "--load-mode", "mmap", "--lazy-mode=auto"}, nil))
+	require.False(t, pageableWeights([]string{"server", "-lm", "mmap+mlock"}, nil))
+	require.False(t, pageableWeights([]string{"server"}, []string{"LLAMA_ARG_LAZY_MODE=off"}))
+	var profile metalProfile
+	const row = `{"n_ctx":16384,"devices":[{"kind":"device","model":10485760,"total":100000000},{"kind":"host","model":5242880}]}`
+	require.NoError(t, json.Unmarshal([]byte(row), &profile.Min))
+	profile.Max = profile.Min
+	args := []string{"server", "--ctx-size", "16384"}
+	got, err := fitMetalContext(context.Background(), args, nil, profile, 15, 0)
+	require.NoError(t, err)
+	require.Equal(t, args, got)
+	_, err = fitMetalContext(context.Background(), args, nil, profile, 9, 0)
+	require.Error(t, err)
+	size, err := profile.Max.requirement(true)
+	require.NoError(t, err)
+	require.Equal(t, metalNeed{host: 10, gpu: 10}, size)
+}
+
+func TestMetalCapacity_PostEvictionWait(t *testing.T) {
+	calls := 0
+	m := metalCapacity{didEvict: true, afterEviction: 2048, ceiling: 8000, minimum: map[string]int{"m": 2048}, models: map[string]config.ModelConfig{"m": {Memory: 2}},
+		processes: map[string]process.Process{"m": newFakeProcess("m")}, logger: logmon.NewWriter(io.Discard), loads: map[string]metalLoad{},
+		readSample: func() (metalSample, error) {
+			calls++
+			s := metalSample{limit: 8192, available: 1920, elastic: 6000}
+			if calls > 1 {
+				s.available = 4096
+			}
+			return s, nil
+		}}
+	_, err := m.prepare(context.Background(), "m", []string{"mlx-serve"})
+	require.NoError(t, err)
+	require.Equal(t, 2048, m.loads["m"].reservation)
+	require.GreaterOrEqual(t, calls, 3)
+}
+
+func TestMetalCapacity_OptionalHintsAndExclusiveLoads(t *testing.T) {
+	for _, hint := range []int{0, 128} {
+		a, b := newFakeProcess("a"), newFakeProcess("b")
+		a.markReady()
+		sample := metalSample{limit: 60 * 1024, used: 4096, available: 32 * 1024, elastic: 48 * 1024, wired: 8192}
+		m := metalCapacity{ceiling: 24 * 1024, readSample: func() (metalSample, error) { return sample, nil }, minimum: map[string]int{"a": 4096, "b": hint * 1024},
+			models: map[string]config.ModelConfig{"b": {Memory: hint}}, processes: map[string]process.Process{"a": a, "b": b}, logger: logmon.NewWriter(io.Discard), loads: map[string]metalLoad{}}
+		p := capacitySwapper{dynamic: &m, solver: newCapacitySolver(24, nil, nil, capacityEvictionLRU)}
+		state := scheduler.PlanningState{Running: []string{"a"}}
+		require.Equal(t, []string{"a"}, p.EvictionFor("b", state).Evict)
+		state.Protected = map[string]struct{}{"a": {}}
+		require.True(t, p.EvictionFor("b", state).Blocked)
+		_, err := m.prepare(context.Background(), "b", []string{"mlx-serve"})
+		require.ErrorIs(t, err, swaputil.ErrInsufficientMemory)
+		a.setState(process.StateStopped)
+		b.setState(process.StateStarting)
+		_, err = m.prepare(context.Background(), "b", []string{"mlx-serve"})
+		require.NoError(t, err)
+		b.markReady()
+		require.True(t, m.loads["b"].exclusive)
+		budget := m.budgetLocked(sample)
+		require.Equal(t, budget.shared, budget.weights["b"])
+		sample.available = 10 * 1024
+		budget = m.budgetLocked(sample)
+		require.Equal(t, budget.shared, budget.weights["b"])
+		require.Equal(t, []string{"b"}, p.EvictionFor("a", scheduler.PlanningState{Running: []string{"b"}}).Evict)
+	}
+}
+
+func TestMetalCapacity_DisplayedReservationFitsPool(t *testing.T) {
+	p := newFakeProcess("model")
+	m := &metalCapacity{ceiling: 30 * 1024, minimum: map[string]int{"model": 80 * 1024}, processes: map[string]process.Process{"model": p},
+		readSample: func() (metalSample, error) {
+			return metalSample{limit: 60 * 1024, available: 50 * 1024, elastic: 55 * 1024}, nil
+		}}
+	matrix := &Matrix{baseRouter: &baseRouter{metal: m}}
+	total, reserved, _ := matrix.MetalCapacity()
+	require.Equal(t, float64(30), total)
+	require.Equal(t, total, reserved["model"])
+}
+
+func TestMetalCapacity_SidecarLimits(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "sidecar.gguf")
+	require.NoError(t, os.WriteFile(file, []byte{0}, 0600))
+	args := []string{"llama-server", "--mmproj", file, "--model-draft=" + file}
+	require.Equal(t, metalNeed{host: 258, gpu: 2}, runtimeAllowance(args, nil))
+	require.Equal(t, metalNeed{host: 258, gpu: 0}, runtimeAllowance(append(args, "--no-mmproj-offload", "-ngld", "0"), nil))
+}
+
+func TestMetalCapacity_ExclusiveWaitForDeviceRelease(t *testing.T) {
+	calls := 0
+	m := metalCapacity{ceiling: 24576, readSample: func() (metalSample, error) {
+		calls++
+		s := metalSample{limit: 61440, available: 30720, elastic: 57344, used: 30720}
+		if calls > 1 {
+			s.used = 4096
+		}
+		return s, nil
+	}}
+	need := metalNeed{host: 45000, gpu: 44000}
+	_, room, err := m.waitForRoom(context.Background(), "target", time.Now().Add(time.Second), func(r launchRoom) bool {
+		return need.check("target", r.physical) == nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, 24576, room.shared)
+	require.NoError(t, need.check("target", room.physical))
+	require.Equal(t, 2, calls)
+}

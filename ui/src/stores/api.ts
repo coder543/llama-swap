@@ -23,6 +23,7 @@ import { sortModels } from "../lib/modelUtils";
 
 // Stores
 export const models = writable<Model[]>([]);
+export const dynamicCapacity = writable(false);
 export const capacityTotal = writable<number>(0);
 export const playgroundModels = writable<Model[]>([]);
 export const profiles = writable<Profile[]>([]);
@@ -64,6 +65,7 @@ export function enableAPIEvents(enabled: boolean): void {
   if (!enabled) {
     apiEventSource?.close();
     apiEventSource = null;
+    dynamicCapacity.set(false);
     capacityTotal.set(0);
     activityRevision.set(0);
     inFlightRequests.set(0);
@@ -94,6 +96,7 @@ export function enableAPIEvents(enabled: boolean): void {
       inflightRequestEntries.set([]);
       uiConfig.set(defaultUIConfig());
       models.set([]);
+      dynamicCapacity.set(false);
       capacityTotal.set(0);
       playgroundModelsRequest++;
       playgroundModelsRefreshQueued = false;
@@ -131,7 +134,18 @@ export function handleAPIEventMessage(data: string): void {
   const message = JSON.parse(data) as APIEventEnvelope;
   switch (message.type) {
     case "capacity": {
-      const { total } = JSON.parse(message.data) as { total: number };
+      const { total, dynamic, reservations, resident } = JSON.parse(message.data) as {
+        total: number;
+        dynamic?: boolean;
+        reservations?: Record<string, number>;
+        resident?: Record<string, number>;
+      };
+      if (dynamic && reservations) {
+        models.update((items) => items.map((m) => Object.hasOwn(reservations, m.id)
+          ? { ...m, memory: reservations[m.id], reservationGiB: reservations[m.id], residentGiB: resident && Object.hasOwn(resident, m.id) ? resident[m.id] : undefined }
+          : m));
+      }
+      dynamicCapacity.set(dynamic === true);
       capacityTotal.set(Number.isFinite(total) && total > 0 ? total : 0);
       break;
     }
@@ -140,6 +154,7 @@ export function handleAPIEventMessage(data: string): void {
       const receivedAt = Date.now();
       const newModels = (JSON.parse(message.data) as Model[]).map((m) => ({
         ...m,
+        memory: m.reservationGiB ?? m.memory,
         readyAt: m.uptimeMs !== undefined ? receivedAt - m.uptimeMs : undefined,
         loadingStartedAt: m.state === "starting" && m.loadingElapsedMs !== undefined
           ? receivedAt - m.loadingElapsedMs : undefined,

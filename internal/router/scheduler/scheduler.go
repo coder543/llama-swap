@@ -61,6 +61,7 @@ type PlanningState struct {
 // distinct from an empty Evict list: it means the target cannot fit until one
 // or more protected models becomes evictable, so the request must stay queued.
 type EvictionDecision struct {
+	Err     error
 	Evict   []string
 	Blocked bool
 }
@@ -148,8 +149,9 @@ type HandlerResp struct {
 
 // SwapDone is reported by a swap goroutine when its target is ready (or failed).
 type SwapDone struct {
-	ModelID string
-	Err     error
+	ReleasedReservation bool
+	ModelID             string
+	Err                 error
 }
 
 // ServeDoneEvent is reported when a tracked ServeHTTP handler returns.

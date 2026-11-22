@@ -1,6 +1,7 @@
 package router
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"strings"
@@ -27,19 +28,30 @@ func NewMatrix(conf config.Config, logs *logmon.Group) (*Matrix, error) {
 		}
 	}
 
+	processes := make(map[string]process.Process, len(conf.Models))
+	var dynamic *metalCapacity
 	var swapper scheduler.Swapper
 	if mtx.CapacityMode() {
 		memory := make(map[string]int, len(conf.Models))
 		costs := make(map[string]int)
 		for modelID, modelConfig := range conf.Models {
 			memory[modelID] = modelConfig.Memory
+
 			if modelConfig.EvictCost != nil {
 				costs[modelID] = *modelConfig.EvictCost
 			}
 		}
+		if mtx.DynamicMemory {
+			var err error
+			dynamic, err = newMetalCapacity(mtx, conf.Models, processes, logs.ProxyLogs)
+			if err != nil {
+				return nil, err
+			}
+		}
 		swapper = &capacitySwapper{
-			solver: newCapacitySolver(mtx.Capacity, memory, costs, capacityStrategy(mtx.Strategy)),
-			logger: logs.ProxyLogs,
+			dynamic: dynamic,
+			solver:  newCapacitySolver(mtx.Capacity, memory, costs, capacityStrategy(mtx.Strategy)),
+			logger:  logs.ProxyLogs,
 		}
 	} else {
 		models, mode := mtx.Program().SynthesizedOrphans()
@@ -60,7 +72,7 @@ func NewMatrix(conf config.Config, logs *logmon.Group) (*Matrix, error) {
 
 	// Build a process for every model in the config. Any model can run alone
 	// even if it is not part of a set; this mirrors proxy.NewMatrix.
-	processes := make(map[string]process.Process, len(conf.Models))
+
 	base, err := newBaseRouter("matrix", conf, processes, logs.ProxyLogs, swapper)
 	if err != nil {
 		return nil, fmt.Errorf("creating base router: %w", err)
@@ -74,10 +86,17 @@ func NewMatrix(conf config.Config, logs *logmon.Group) (*Matrix, error) {
 			base.procCancel()
 			return nil, fmt.Errorf("creating process for %q: %w", mid, err)
 		}
+		if dynamic != nil {
+			p.PrepareCommand = func(ctx context.Context, args []string) ([]string, error) { return dynamic.prepare(ctx, mid, args) }
+		}
 		processes[mid] = p
 	}
 
 	r := &Matrix{baseRouter: base}
+	base.metal = dynamic
+	if dynamic != nil {
+		go dynamic.monitor(base.shutdownCtx)
+	}
 	go base.run()
 	return r, nil
 }

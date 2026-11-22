@@ -116,6 +116,10 @@ func (s *FIFO) OnRequest(req HandlerReq) {
 
 	planning := s.planningState(req.Model)
 	decision := s.planner.EvictionFor(req.Model, planning)
+	if decision.Err != nil {
+		s.grantError(req, decision.Err)
+		return
+	}
 	evict := decision.Evict
 
 	// (3) Fast path: ready, nothing to evict, and nobody is evicting us.
@@ -203,6 +207,9 @@ func (s *FIFO) OnCancel(req HandlerReq) {
 func (s *FIFO) OnSwapDone(ev SwapDone) {
 	sw, ok := s.active[ev.ModelID]
 	if !ok {
+		if ev.ReleasedReservation {
+			s.drainQueue()
+		}
 		return
 	}
 	delete(s.active, ev.ModelID)
@@ -428,6 +435,10 @@ func (s *FIFO) drainQueue() {
 		}
 		planning := s.planningState(req.Model)
 		decision := s.planner.EvictionFor(req.Model, planning)
+		if decision.Err != nil {
+			s.grantError(req, decision.Err)
+			continue
+		}
 		evict := decision.Evict
 		if state == process.StateReady && !decision.Blocked && len(evict) == 0 && !collidesWith(req.Model, evict, s.active) {
 			s.logger.Debugf("%s: queued request for model %s now served fast-path", s.name, req.Model)

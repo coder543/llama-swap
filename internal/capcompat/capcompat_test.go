@@ -200,6 +200,17 @@ func TestCapcompat_LlamaServerListingNeverUsesTrainingContext(t *testing.T) {
 	assert.Equal(t, 220160, entry.ContextTokens())
 }
 
+func TestCapcompat_LlamaServerMixedTemplateCaps(t *testing.T) {
+	up := newUpstream(t, map[string][]byte{
+		"/v1/models": fixture(t, "llama-server", "v1_models.json"),
+		"/props":     []byte(`{"default_generation_settings":{"n_ctx":200704},"chat_template_caps":{"supports_tools":true,"supports_tool_calls":true,"reasoning_effort_levels":["low","high"]}}`),
+	})
+	info, err := Detect(context.Background(), up.client(t), "gemma")
+	require.NoError(t, err)
+	assert.True(t, info.Capabilities.Tools)
+	assert.Equal(t, 200704, info.Capabilities.Context)
+}
+
 func TestCapcompat_DetectLlamaServerIgnoresListingCapabilities(t *testing.T) {
 	// The listing carries an Ollama-style models[] block whose capabilities
 	// array says "multimodal" for this model, while /props reports every

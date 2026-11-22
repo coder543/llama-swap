@@ -31,6 +31,25 @@ func TestConfigSchema_CapacityRequiresModelMemory(t *testing.T) {
 		yaml    string
 		wantErr bool
 	}{
+		{name: "dynamic capacity accepts omitted hints", yaml: `
+models:
+  a: {cmd: llama-server}
+  b: {cmd: mlx-serve, memory: 40}
+matrix: {capacity: 60, dynamicMemory: true}
+`},
+		{name: "canonical dynamic capacity accepts omitted hints", yaml: `
+models:
+  a: {cmd: llama-server}
+routing:
+  router:
+    use: matrix
+    settings:
+      matrix: {capacity: 60, dynamicMemory: true}
+`},
+		{name: "static capacity rejects zero hints", yaml: `
+models: {a: {cmd: echo, memory: 0}}
+matrix: {capacity: 60}
+`, wantErr: true},
 		{
 			name: "legacy capacity missing memory",
 			yaml: `

@@ -6,6 +6,7 @@ import (
 	"sort"
 
 	"github.com/mostlygeek/llama-swap/internal/logmon"
+	"github.com/mostlygeek/llama-swap/internal/process"
 	"github.com/mostlygeek/llama-swap/internal/router/scheduler"
 )
 
@@ -27,6 +28,7 @@ type capacitySolver struct {
 }
 
 type capacitySolveResult struct {
+	Err error
 	solveResult
 	Blocked bool
 }
@@ -198,8 +200,9 @@ func (s *capacitySolver) evictCost(model string) int {
 // capacitySwapper adapts the capacity solver to the scheduler's speculative
 // planning interface and logs only decisions that are actually committed.
 type capacitySwapper struct {
-	solver *capacitySolver
-	logger *logmon.Monitor
+	dynamic *metalCapacity
+	solver  *capacitySolver
+	logger  *logmon.Monitor
 
 	lastTarget string
 	lastState  scheduler.PlanningState
@@ -208,6 +211,55 @@ type capacitySwapper struct {
 }
 
 func (p *capacitySwapper) solve(target string, state scheduler.PlanningState) capacitySolveResult {
+	if m := p.dynamic; m != nil {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.processes[target].State() == process.StateReady {
+			return capacitySolveResult{}
+		}
+		if m.loading != "" {
+			return capacitySolveResult{Blocked: true}
+		}
+		fresh, err := m.readSample()
+		if err != nil {
+			return capacitySolveResult{Err: err}
+		}
+		m.sample = fresh
+		solver := *p.solver
+		budget := m.budgetLocked(m.sample)
+		solver.capacity, solver.memory = budget.shared, budget.weights
+		// Preserve configured cost units (GiB) for a model with inferred memory.
+		solver.costs = make(map[string]int, len(budget.weights))
+		for id, size := range budget.weights {
+			cost := m.models[id].Memory
+			if cost == 0 {
+				cost = max(1, (size+mibPerGiB-1)/mibPerGiB)
+			}
+			if explicit, ok := p.solver.costs[id]; ok {
+				cost = explicit
+			}
+			solver.costs[id] = cost
+		}
+		// A TTL stop can overlap a fresh request. Plan for the next incarnation.
+		if i := slices.Index(state.Running, target); i >= 0 {
+			state.Running = slices.Delete(slices.Clone(state.Running), i, i+1)
+			solver.memory[target] = m.minimum[target]
+		}
+		if need := solver.memory[target]; need == 0 || need > solver.capacity {
+			// A hint selects exclusive scheduling. Only a runtime projection
+			// can establish that the model itself exceeds physical headroom.
+			if err := m.physicalMinimum[target].check(target, budget.physical); err != nil {
+				return capacitySolveResult{Err: err}
+			}
+			for _, id := range state.Running {
+				if _, protected := state.Protected[id]; protected {
+					return capacitySolveResult{Blocked: true}
+				}
+			}
+			return capacitySolveResult{solveResult: solveResult{Evict: slices.Clone(state.Running), TargetSet: []string{target}, SetName: "capacity"}}
+		}
+		return solver.Solve(target, state)
+	}
 	if p.lastValid && p.lastTarget == target && planningStatesEqual(p.lastState, state) {
 		return p.lastResult
 	}
@@ -221,11 +273,35 @@ func (p *capacitySwapper) solve(target string, state scheduler.PlanningState) ca
 
 func (p *capacitySwapper) EvictionFor(target string, state scheduler.PlanningState) scheduler.EvictionDecision {
 	result := p.solve(target, state)
-	return scheduler.EvictionDecision{Evict: result.Evict, Blocked: result.Blocked}
+	if p.dynamic != nil {
+		p.lastResult = result
+	}
+	return scheduler.EvictionDecision{Evict: result.Evict, Blocked: result.Blocked, Err: result.Err}
 }
 
 func (p *capacitySwapper) OnSwapStart(target string, state scheduler.PlanningState) {
-	result := p.solve(target, state)
+	result := p.lastResult
+	if p.dynamic == nil {
+		result = p.solve(target, state)
+	}
+	if m := p.dynamic; m != nil {
+		m.mu.Lock()
+		budget := m.budgetLocked(m.sample)
+		total, weights := budget.shared, budget.weights
+		m.displayDuringLoad = total
+		m.afterEviction = 0
+		m.didEvict = len(result.Evict) > 0
+		if m.didEvict {
+			for _, id := range state.Running {
+				if !slices.Contains(result.Evict, id) {
+					total -= weights[id]
+				}
+			}
+			m.afterEviction = max(0, total)
+		}
+		m.loading = target
+		m.mu.Unlock()
+	}
 	switch {
 	case len(result.Evict) > 0:
 		p.logger.Infof("matrix: model=%s set=capacity evict=%v target=%v cost=%d",

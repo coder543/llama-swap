@@ -117,6 +117,8 @@ type ProcessCommand struct {
 	// process. Defaults to cmdWaitDelay; tests override it to keep the
 	// pipe-close backstop from dominating their runtime.
 	waitDelay time.Duration
+	// PrepareCommand is set by the router before the first start.
+	PrepareCommand func(context.Context, []string) ([]string, error)
 
 	startCh     chan startReq
 	stopCh      chan stopReq
@@ -478,6 +480,12 @@ func (p *ProcessCommand) doStart(startCtx context.Context, healthCheckTimeout ti
 		return startResult{err: fmt.Errorf("unable to get sanitized command: %w", err)}
 	}
 
+	if p.PrepareCommand != nil {
+		args, err = p.PrepareCommand(startCtx, args)
+		if err != nil {
+			return startResult{err: err}
+		}
+	}
 	proxyURL, err := url.Parse(p.config.Proxy)
 	if err != nil {
 		return startResult{err: fmt.Errorf("invalid proxy URL %q: %w", p.config.Proxy, err)}

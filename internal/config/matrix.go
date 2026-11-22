@@ -12,11 +12,13 @@ var varKeyPattern = regexp.MustCompile(`^[a-zA-Z0-9.-]{1,32}$`)
 
 // MatrixConfig represents the swap matrix configuration block.
 type MatrixConfig struct {
-	Capacity   int               `yaml:"capacity"`
-	Strategy   string            `yaml:"strategy"`
-	Var        map[string]string `yaml:"vars"`
-	EvictCosts map[string]int    `yaml:"evict_costs"`
-	Sets       OrderedSets       `yaml:"sets"`
+	DynamicMemory    bool              `yaml:"dynamicMemory"`
+	SystemReserveMiB *int              `yaml:"systemReserveMiB"`
+	Capacity         int               `yaml:"capacity"`
+	Strategy         string            `yaml:"strategy"`
+	Var              map[string]string `yaml:"vars"`
+	EvictCosts       map[string]int    `yaml:"evict_costs"`
+	Sets             OrderedSets       `yaml:"sets"`
 
 	program *matrixdsl.Program
 }
@@ -59,6 +61,12 @@ func (os *OrderedSets) UnmarshalYAML(value *yaml.Node) error {
 
 // ValidateMatrix validates and compiles a matrix configuration.
 func ValidateMatrix(matrix *MatrixConfig, models map[string]ModelConfig) error {
+	if matrix.DynamicMemory && (matrix.Capacity <= 0 || matrix.Capacity > 1<<20) {
+		return fmt.Errorf("dynamicMemory requires a positive capacity in GiB, at most 1048576")
+	}
+	if matrix.SystemReserveMiB != nil && (!matrix.DynamicMemory || *matrix.SystemReserveMiB < 0) {
+		return fmt.Errorf("systemReserveMiB requires dynamicMemory and a nonnegative reserve")
+	}
 	if matrix.Capacity < 0 {
 		return fmt.Errorf("capacity must be a positive integer")
 	}
@@ -130,7 +138,10 @@ func validateCapacityMatrix(matrix *MatrixConfig, models map[string]ModelConfig)
 	}
 
 	for modelID, model := range models {
-		if model.Memory <= 0 {
+		if matrix.DynamicMemory && model.Memory > 1<<20 {
+			return fmt.Errorf("model %s memory is too large", modelID)
+		}
+		if model.Memory < 0 || (model.Memory == 0 && !matrix.DynamicMemory) {
 			return fmt.Errorf("model %s memory must be a positive integer when matrix.capacity is set", modelID)
 		}
 		if model.EvictCost != nil && *model.EvictCost < 0 {

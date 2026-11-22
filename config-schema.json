@@ -4,9 +4,7 @@
     "title": "llama-swap configuration",
     "description": "Configuration file for llama-swap",
     "type": "object",
-    "required": [
-        "models"
-    ],
+    "anyOf": [{ "required": ["models"] }, { "required": ["ggufDiscovery"] }],
     "definitions": {
         "macros": {
             "type": "object",
@@ -122,6 +120,15 @@
             "type": "object",
             "description": "Alternative to groups for running concurrent models. Use capacity mode with capacity plus per-model memory, or set mode with named expressions. A config must use either groups or matrix, not both.",
             "properties": {
+                "dynamicMemory": {
+                    "type": "boolean",
+                    "description": "Use live Apple Silicon host and Metal memory budgets."
+                },
+                "systemReserveMiB": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Host headroom to leave in dynamic mode, default 1024 MiB."
+                },
                 "capacity": {
                     "type": "integer",
                     "minimum": 1,
@@ -209,10 +216,60 @@
                         ]
                     }
                 }
+            ],
+            "allOf": [
+                {
+                    "if": {
+                        "required": [
+                            "systemReserveMiB"
+                        ]
+                    },
+                    "then": {
+                        "required": [
+                            "dynamicMemory"
+                        ],
+                        "properties": {
+                            "dynamicMemory": {
+                                "const": true
+                            }
+                        }
+                    }
+                },
+                {
+                    "if": {
+                        "required": [
+                            "dynamicMemory"
+                        ],
+                        "properties": {
+                            "dynamicMemory": {
+                                "const": true
+                            }
+                        }
+                    },
+                    "then": {
+                        "required": [
+                            "capacity"
+                        ]
+                    }
+                }
             ]
         }
     },
     "properties": {
+        "ggufDiscovery": {
+            "type": "object",
+            "description": "Discover local GGUF language models from Hugging Face snapshots on startup and configuration reload.",
+            "required": ["cacheDir", "server"],
+            "additionalProperties": false,
+            "properties": {
+                "cacheDir": { "type": "string", "minLength": 1 },
+                "server": { "type": "string", "minLength": 1 },
+                "args": { "type": "array", "items": { "type": "string" } },
+                "presets": { "type": "array", "items": { "type": "string" } },
+                "exclude": { "type": "array", "items": { "type": "string" } },
+                "memory": { "type": "integer", "minimum": 0 }
+            }
+        },
         "healthCheckTimeout": {
             "type": "integer",
             "minimum": 15,
@@ -608,8 +665,8 @@
                     },
                     "memory": {
                         "type": "integer",
-                        "minimum": 1,
-                        "description": "Memory reserved by this model in matrix capacity mode, displayed as GB in the UI. Must match matrix.capacity; this is a configured estimate, not measured usage."
+                        "minimum": 0,
+                        "description": "Per-model reservation. Required in static capacity mode. In dynamic mode this is an optional GiB floor for scheduling. Unprofiled runtimes without a hint run alone."
                     },
                     "evictCost": {
                         "type": "integer",
@@ -1102,6 +1159,7 @@
                 ],
                 "properties": {
                     "matrix": {
+                        "properties": { "dynamicMemory": { "const": false } },
                         "required": [
                             "capacity"
                         ]
@@ -1112,6 +1170,7 @@
                 "properties": {
                     "models": {
                         "additionalProperties": {
+                            "properties": { "memory": { "minimum": 1 } },
                             "required": [
                                 "memory"
                             ]
@@ -1148,6 +1207,7 @@
                                         ],
                                         "properties": {
                                             "matrix": {
+                                                "properties": { "dynamicMemory": { "const": false } },
                                                 "required": [
                                                     "capacity"
                                                 ]
@@ -1164,6 +1224,7 @@
                 "properties": {
                     "models": {
                         "additionalProperties": {
+                            "properties": { "memory": { "minimum": 1 } },
                             "required": [
                                 "memory"
                             ]

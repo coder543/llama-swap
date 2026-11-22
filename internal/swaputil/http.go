@@ -38,11 +38,12 @@ type ReqContextData struct {
 const MaxMultiPartSize = 32 << 20
 
 var (
-	ReqContextKey        = &contextkey{"context"}
-	ErrNoModelInContext  = fmt.Errorf("no model in request context")
-	ErrNoRouterFound     = fmt.Errorf("no router found for model")
-	ErrNoPeerModelFound  = fmt.Errorf("peer model not found")
-	ErrNoLocalModelFound = fmt.Errorf("local model not found")
+	ErrInsufficientMemory = errors.New("insufficient model memory")
+	ReqContextKey         = &contextkey{"context"}
+	ErrNoModelInContext   = fmt.Errorf("no model in request context")
+	ErrNoRouterFound      = fmt.Errorf("no router found for model")
+	ErrNoPeerModelFound   = fmt.Errorf("peer model not found")
+	ErrNoLocalModelFound  = fmt.Errorf("local model not found")
 )
 
 // IsWebSocketUpgrade reports whether r contains a valid websocket protocol
@@ -180,6 +181,8 @@ func SendError(w http.ResponseWriter, r *http.Request, err error) {
 		SendResponse(w, r, http.StatusNotFound, "no peer found for requested model")
 	case errors.Is(err, ErrNoLocalModelFound):
 		SendResponse(w, r, http.StatusNotFound, "no local server found for requested model")
+	case errors.Is(err, ErrInsufficientMemory):
+		SendResponse(w, r, http.StatusServiceUnavailable, err.Error())
 	case errors.Is(err, ErrNoRouterFound):
 		SendResponse(w, r, http.StatusNotFound, "no router for requested model")
 	default:

@@ -178,7 +178,7 @@ type ModelConfig struct {
 	Capabilities ModelCapConfig `yaml:"capabilities"`
 
 	// Capacity-based matrix settings. Memory is measured in the same arbitrary
-	// units as matrix.capacity. EvictCost defaults to Memory when omitted; the
+	// units as matrix.capacity. Dynamic mode accepts an optional GiB hint. The
 	// pointer preserves an explicitly configured zero cost.
 	Memory    int  `yaml:"memory"`
 	EvictCost *int `yaml:"evictCost"`
@@ -187,9 +187,8 @@ type ModelConfig struct {
 	HealthCheckTimeout int `yaml:"healthCheckTimeout"`
 }
 
-func (m *ModelConfig) UnmarshalYAML(unmarshal func(interface{}) error) error {
-	type rawModelConfig ModelConfig
-	defaults := rawModelConfig{
+func defaultModelConfig() ModelConfig {
+	defaults := ModelConfig{
 		Cmd:              "",
 		CmdStop:          "",
 		Proxy:            MODEL_CONFIG_DEFAULT_PROXY,
@@ -220,6 +219,12 @@ func (m *ModelConfig) UnmarshalYAML(unmarshal func(interface{}) error) error {
 		defaults.CmdStop = "taskkill /f /t /pid ${PID}"
 	}
 
+	return defaults
+}
+
+func (m *ModelConfig) UnmarshalYAML(unmarshal func(interface{}) error) error {
+	type rawModelConfig ModelConfig
+	defaults := rawModelConfig(defaultModelConfig())
 	if err := unmarshal(&defaults); err != nil {
 		return err
 	}

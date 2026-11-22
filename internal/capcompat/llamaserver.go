@@ -34,7 +34,7 @@ type propsResponse struct {
 
 	// ChatTemplateCaps is what llama.cpp detected about the model's chat
 	// template. Older builds omit it entirely.
-	ChatTemplateCaps map[string]bool `json:"chat_template_caps"`
+	ChatTemplateCaps map[string]any `json:"chat_template_caps"`
 
 	ChatTemplate string `json:"chat_template"`
 }
@@ -119,7 +119,7 @@ func (p llamaServerProber) Probe(ctx context.Context, c *Client, models ModelsRe
 // looking for a tools loop in the template source.
 func (llamaServerProber) supportsTools(props propsResponse) bool {
 	if len(props.ChatTemplateCaps) > 0 {
-		return props.ChatTemplateCaps["supports_tools"] && props.ChatTemplateCaps["supports_tool_calls"]
+		return props.ChatTemplateCaps["supports_tools"] == true && props.ChatTemplateCaps["supports_tool_calls"] == true
 	}
 	return strings.Contains(props.ChatTemplate, "tools")
 }

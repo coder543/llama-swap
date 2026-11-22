@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"golang.org/x/sys/windows"
 )
 
 func validateStorePath(path string) error {
@@ -49,3 +51,5 @@ func checkDirWritableWindows(dir string) error {
 	tmp.Close()
 	return os.Remove(tmp.Name())
 }
+
+func joinCommand(args []string) string { return windows.ComposeCommandLine(args) }

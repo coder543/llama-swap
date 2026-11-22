@@ -3,15 +3,15 @@ title: Routing capacity and request queues
 summary: Configure memory capacity, eviction policy, concurrency limits, and queued work while a model is loading or busy.
 category: guides
 tags: [routing, queue, capacity, concurrency, concurrency-limit, max-concurrent-requests, global-concurrency-limit, rate-limit]
-config_keys: [routing, matrix.capacity, matrix.strategy, models.*.memory, models.*.evictCost, models.*.concurrencyLimit, globalConcurrencyLimit]
-updated: 2026-10-16
+config_keys: [ggufDiscovery, routing, matrix.capacity, matrix.strategy, matrix.dynamicMemory, matrix.systemReserveMiB, models.*.memory, models.*.evictCost, models.*.concurrencyLimit, globalConcurrencyLimit]
+updated: 2026-11-22
 ---
 
 # Routing capacity and request queues
 
 ## Memory capacity and eviction
 
-Use matrix capacity mode to fit models into a shared memory budget. Set a
+Use static matrix capacity mode to fit models into a fixed memory budget. Set a
 positive `memory` reservation in GB on every model and a matching total
 `capacity` in GB. These values are planning estimates, not measured GPU usage.
 The planner is technically unitless; the UI consistently displays GB.
@@ -71,6 +71,22 @@ may coexist, then set client timeouts high enough for the queue and load time.
 Inspect the Activity view and logs when latency grows. A queue that never drains
 usually means the command, proxy, or health check is wrong; see
 `guides/model-runtime/troubleshooting-model-wont-load`.
+
+### Apple Silicon dynamic capacity
+
+Set `matrix.dynamicMemory: true` with a cgo-enabled Apple Silicon build. The configured capacity sets the pool size for concurrent models in GiB. The router uses the smaller of host and Metal headroom, credits its own loaded models, and keeps `systemReserveMiB` of host memory free (default 1024). The dashboard shows the reservation and estimated resident usage. The GPU driver counter is system-wide, so activity in other apps during a load can affect attribution.
+
+For `llama-server`, use a release supporting the router measurement worker. Omit the context option to enable Auto, and use `--fit-ctx` to specify the minimum. The router measures the configured command and reduces Auto context to fit alongside resident models. Projector and separate draft files contribute to the startup allowance. The optional `memory` hint can raise the reservation. MLX-Serve reports its live allocator through `/props`. Give it a hint covering weights and desired cache growth to permit co-residency. A runtime without a preflight estimate or hint takes the entire pool for its lifetime.
+
+Any model whose reservation exceeds the shared pool can run alone. The scheduler waits for active requests and evicts idle siblings. An exclusive llama.cpp load must fit its projected Metal allocations and unified memory after the host reserve. Under normal memory pressure macOS can reclaim pageable memory. Auto still targets the shared budget whenever its minimum context fits.
+
+### Local GGUF discovery
+
+Add `ggufDiscovery` at the top level to scan a Hugging Face hub cache when the configuration loads. Set `cacheDir` to the directory containing `models--*` directories and `server` to the llama-server executable. Optional `args` are individual default command-line arguments. For a static capacity matrix, supply `ggufDiscovery.memory` as the common reservation for discovered models.
+
+The scan registers one entry per repository and quant, prefers a complete snapshot at `refs/main`, and checks for a language-model context key. It groups split shards and pairs local projectors and speculative heads from the same snapshot. Explicit model entries, their weight paths, and existing routing names take precedence. List exact model IDs under `ggufDiscovery.exclude` to skip incompatible builds or variants served by another runtime. Generated servers bind to loopback, use offline mode, and inherit the global TTL.
+
+The optional `presets` list accepts local llama-server INI files. Later files override individual settings. On a Mac, list Llama.app’s generated `models.ini` first and your `models.user.ini` second to carry over pinned contexts, draft settings, templates, adapters, aliases, and hidden entries. Newly cached weights can be discovered independently of the app. Reload llama-swap after adding or removing models to refresh the catalog. A configuration reload stops managed runtimes.
 
 ## Global concurrency limit
 

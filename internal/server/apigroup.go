@@ -21,16 +21,18 @@ import (
 
 // apiModel is one entry in the /api/events modelStatus payload.
 type apiModel struct {
-	Id            string         `json:"id"`
-	Name          string         `json:"name"`
-	Description   string         `json:"description"`
-	State         string         `json:"state"`
-	Unlisted      bool           `json:"unlisted"`
-	PeerID        string         `json:"peerID"`
-	Aliases       []string       `json:"aliases,omitempty"`
-	Capabilities  map[string]any `json:"capabilities,omitempty"`
-	ContextLength int            `json:"context_length,omitempty"`
-	Memory        int            `json:"memory,omitempty"`
+	Id             string         `json:"id"`
+	Name           string         `json:"name"`
+	Description    string         `json:"description"`
+	State          string         `json:"state"`
+	Unlisted       bool           `json:"unlisted"`
+	PeerID         string         `json:"peerID"`
+	Aliases        []string       `json:"aliases,omitempty"`
+	Capabilities   map[string]any `json:"capabilities,omitempty"`
+	ContextLength  int            `json:"context_length,omitempty"`
+	Memory         int            `json:"memory,omitempty"`
+	ReservationGiB float64        `json:"reservationGiB,omitempty"`
+	ResidentGiB    float64        `json:"residentGiB,omitempty"`
 	// ReadySince is when the model last became ready (RFC 3339). Only set
 	// while the model is ready.
 	ReadySince string `json:"readySince,omitempty"`
@@ -120,6 +122,7 @@ func (s *Server) handleAPIActiveProfile(w http.ResponseWriter, r *http.Request) 
 func (s *Server) modelStatus() []apiModel {
 	running := s.local.RunningStatus()
 	capacityEnabled := s.capacityTotal() > 0
+	_, reserved, resident := s.metalCapacity()
 
 	ids := make([]string, 0, len(s.cfg.Models))
 	for id := range s.cfg.Models {
@@ -169,6 +172,8 @@ func (s *Server) modelStatus() []apiModel {
 			Capabilities:     capsMap,
 			ContextLength:    ctxLen,
 			Memory:           memory,
+			ReservationGiB:   reserved[id],
+			ResidentGiB:      resident[id],
 			ReadySince:       readySince,
 			UptimeMs:         uptimeMs,
 			LoadingProgress:  loading.Progress,
@@ -634,7 +639,14 @@ func (s *Server) handleAPIEvents(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		sendCapacity := func() {
-			if data, err := json.Marshal(map[string]int{"total": s.capacityTotal()}); err == nil {
+			payload := map[string]any{"total": s.capacityTotal()}
+			if n, weights, resident := s.metalCapacity(); weights != nil {
+				payload["reservations"] = weights
+				payload["resident"] = resident
+				payload["total"] = n
+				payload["dynamic"] = true
+			}
+			if data, err := json.Marshal(payload); err == nil {
 				send(messageEnvelope{Type: msgTypeCapacity, Data: string(data)})
 			}
 		}
@@ -666,6 +678,7 @@ func (s *Server) handleAPIEvents(w http.ResponseWriter, r *http.Request) {
 			event.On(func(e swaputil.ProcessStateChangeEvent) { sendModels() }),
 			event.On(func(e swaputil.ProcessLoadingEvent) { sendModels() }),
 			event.On(func(e swaputil.ModelCapabilitiesChangedEvent) { sendModels() }),
+			event.On(func(e swaputil.CapacityChangedEvent) { sendCapacity() }),
 			event.On(func(e swaputil.ConfigFileChangedEvent) {
 				sendCapacity()
 				sendModels()
