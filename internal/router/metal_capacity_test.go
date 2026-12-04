@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -202,4 +204,91 @@ func TestMetalCapacity_ExclusiveWaitForDeviceRelease(t *testing.T) {
 	require.Equal(t, 24576, room.shared)
 	require.NoError(t, need.check("target", room.physical))
 	require.Equal(t, 2, calls)
+}
+
+func TestMetalCapacity_MLXServeCommand(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want bool
+	}{
+		{[]string{"/opt/bin/mlx-serve", "--serve"}, true},
+		{[]string{"wrapper", "-port", "8080", "--", "/opt/bin/mlx-serve", "--serve"}, true},
+		{[]string{"wrapper", "--", "python3", "mlx-serve"}, false},
+		{[]string{"llama-server", "--model", "mlx-serve"}, false},
+		{[]string{"wrapper", "--"}, false},
+		{nil, false},
+	} {
+		require.Equal(t, tc.want, isMLXServe(tc.args), "%v", tc.args)
+	}
+}
+
+func TestMetalCapacity_SplashFootprint(t *testing.T) {
+	const g = mibPerGiB
+	q, other := newFakeProcess("splash"), newFakeProcess("other")
+	q.markReady()
+	s := metalSample{limit: 60 * g, used: 38 * g, available: 14 * g, elastic: 46 * g, wired: 15 * g}
+	m := metalCapacity{baseline: metalSample{used: 7 * g, wired: 14 * g}, ceiling: 60 * g, reserve: g,
+		loads:     map[string]metalLoad{"splash": {gpu: 31 * g, host: 31 * g, measured: true, exclusive: true, reservation: 32 * g}},
+		processes: map[string]process.Process{"splash": q, "other": other}, minimum: map[string]int{"splash": 32 * g},
+		readSample: func() (metalSample, error) { return s, nil }}
+	matrix := &Matrix{baseRouter: &baseRouter{metal: &m}}
+	total, reserved, resident := matrix.MetalCapacity()
+	require.Equal(t, 44.0, total) // 14 free + 31 uncompressed footprint - 1 reserve.
+	require.Equal(t, 32.0, reserved["splash"])
+	require.Equal(t, 31.0, resident["splash"])
+	s.available += 8 * g
+	s.used -= 8 * g
+	m.loads["splash"] = metalLoad{gpu: 23 * g, host: 23 * g, measured: true, reservation: 32 * g}
+	total, _, resident = matrix.MetalCapacity()
+	require.Equal(t, 44.0, total)
+	require.Equal(t, 23.0, resident["splash"])
+	other.markReady()
+	m.loads["other"] = metalLoad{gpu: 5 * g, host: 5 * g, reservation: 6 * g}
+	s.used += 5 * g
+	s.available -= 5 * g
+	s.wired = m.baseline.wired + 28*g
+	total, _, resident = matrix.MetalCapacity()
+	require.Equal(t, 44.0, total)
+	require.Equal(t, 5.0, resident["other"])
+	s.available -= 4 * g // external allocation
+	total, _, _ = matrix.MetalCapacity()
+	require.Equal(t, 40.0, total)
+	// Only 5 GiB of the measured model's 20 GiB Metal allocations are charged.
+	m.loads["splash"] = metalLoad{gpu: 20 * g, host: 5 * g, measured: true, reservation: 32 * g}
+	m.loads["other"] = metalLoad{gpu: 20 * g, host: 20 * g, reservation: 22 * g}
+	s.used = m.baseline.used + 40*g
+	s.wired = m.baseline.wired + 25*g
+	_, _, resident = matrix.MetalCapacity()
+	require.Equal(t, 20.0, resident["other"])
+
+}
+
+func TestMetalCapacity_SplashTelemetry(t *testing.T) {
+	for _, cmd := range [][]string{{"splash", "serve"}, {"webui-proxy", "-port", "15803", "--", "/path/python3", "-u", "/path/install/launcher.py", "serve", "--model", "a"}} {
+		require.True(t, isSplashServe(cmd))
+	}
+	require.False(t, isSplashServe([]string{"llama-server", "-m", "splash"}))
+	for _, tc := range []struct {
+		body string
+		ok   bool
+	}{
+		{`{"memory_actual":{"current_bytes":32212254720},"memory_governor":{"host_telemetry":{"phys_footprint_bytes":33285996544,"compressed_bytes":1073741824}}}`, true},
+		{`{"memory_actual":{"current_bytes":32212254720}}`, false},
+		{`{"memory_actual":{"current_bytes":32212254720},"memory_governor":{"host_telemetry":{"phys_footprint_bytes":33285996544}}}`, false},
+		{`{"memory_governor":{"host_telemetry":{"phys_footprint_bytes":33285996544}}}`, false},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/status" {
+				http.NotFound(w, r)
+				return
+			}
+			io.WriteString(w, tc.body)
+		}))
+		usage, ok := splashMemory(context.Background(), srv.URL)
+		srv.Close()
+		require.Equal(t, tc.ok, ok)
+		if ok {
+			require.Equal(t, liveMetalUsage{gpu: 30720, footprint: 31744, compressed: 1024}, usage)
+		}
+	}
 }

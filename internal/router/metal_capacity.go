@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -27,8 +28,10 @@ const mibPerGiB = 1024
 type metalSample struct{ limit, used, available, elastic, wired int }
 type metalLoad struct {
 	host, gpu, reservation int
-	exclusive              bool
-	before                 metalSample
+	// Host was measured directly, excluding the logical size of compressed pages.
+	measured  bool
+	exclusive bool
+	before    metalSample
 }
 type metalCapacity struct {
 	readSample        func() (metalSample, error)
@@ -82,7 +85,7 @@ type metalBudget struct {
 
 func (m *metalCapacity) budgetLocked(s metalSample) metalBudget {
 	weights := maps.Clone(m.minimum)
-	var managedGPU, hostOnly int
+	var managedGPU, hostOnly, measuredGPU, measuredHost, measuredWiredLimit int
 	var exclusive string
 	for id, l := range m.loads {
 		st := m.processes[id].State()
@@ -90,7 +93,13 @@ func (m *metalCapacity) budgetLocked(s metalSample) metalBudget {
 			continue
 		}
 		managedGPU += l.gpu
-		hostOnly += max(0, l.host-l.gpu)
+		if l.measured {
+			measuredGPU += l.gpu
+			measuredHost += l.host
+			measuredWiredLimit += min(l.gpu, l.host)
+		} else {
+			hostOnly += max(0, l.host-l.gpu)
+		}
 		weights[id] = l.reservation
 		if l.exclusive {
 			exclusive = id
@@ -98,15 +107,25 @@ func (m *metalCapacity) budgetLocked(s metalSample) metalBudget {
 	}
 	otherGPU := max(0, s.used-m.baseline.used-managedGPU)
 	managedWired := min(managedGPU, max(0, s.wired-m.baseline.wired-otherGPU))
-	hostCredit := hostOnly + managedWired - m.reserve
+	// Give measured models their footprint once. Only residual wiring can
+	// be attributed to the models that still need a global-delta estimate.
+	measuredWired := min(managedWired, measuredWiredLimit)
+	estimatedWired := min(managedGPU-measuredGPU, managedWired-measuredWired)
+	hostCredit := hostOnly + estimatedWired + measuredHost - m.reserve
+	elasticCredit := hostOnly + estimatedWired + measuredWired - m.reserve
 	gpu := max(0, s.limit-max(0, s.used-managedGPU))
 	shared := max(0, min(m.ceiling, s.available+hostCredit, gpu))
 	if exclusive != "" {
-		weights[exclusive] = shared
+		// A model with a known requirement can share again if headroom recovers.
+		if n := weights[exclusive]; n > 0 {
+			weights[exclusive] = min(n, shared)
+		} else {
+			weights[exclusive] = shared
+		}
 	}
 	return metalBudget{
-		shared: shared, physical: metalNeed{host: max(0, s.elastic+hostCredit), gpu: gpu},
-		weights: weights, wiredShare: float64(managedWired) / float64(max(managedGPU, 1)),
+		shared: shared, physical: metalNeed{host: max(0, s.available+hostCredit, s.elastic+elasticCredit), gpu: gpu},
+		weights: weights, wiredShare: float64(estimatedWired) / float64(max(managedGPU-measuredGPU, 1)),
 	}
 }
 
@@ -260,7 +279,7 @@ func (m *metalCapacity) prepare(ctx context.Context, id string, args []string) (
 		reservation = room.shared
 	}
 	m.mu.Lock()
-	m.loads[id] = metalLoad{before: sample, reservation: reservation, exclusive: exclusive}
+	m.loads[id] = metalLoad{before: sample, reservation: shared, exclusive: exclusive}
 	m.mu.Unlock()
 	m.logger.Infof("matrix: %s admitted with %d MiB reserved (exclusive=%t)", id, reservation, exclusive)
 	return args, nil
@@ -311,6 +330,76 @@ func mlxActive(ctx context.Context, base string) (int, bool) {
 	return int((props.Memory.Active + props.Memory.Cache) >> 20), true
 }
 
+// Launchers can put the backend command after a literal "--".
+func isMLXServe(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	if filepath.Base(args[0]) == "mlx-serve" {
+		return true
+	}
+	i := slices.Index(args, "--")
+	return i >= 1 && i+1 < len(args) && filepath.Base(args[i+1]) == "mlx-serve"
+}
+
+func isSplashServe(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	if filepath.Base(args[0]) == "webui-proxy" {
+		i := slices.Index(args, "--")
+		if i < 1 {
+			return false
+		}
+		args = args[i+1:]
+	}
+	if len(args) < 2 {
+		return false
+	}
+	if filepath.Base(args[0]) == "splash" {
+		return args[1] == "serve" || args[1] == "serve-native"
+	}
+	// The packaged CLI execs its bundled Python with install/launcher.py.
+	if !strings.HasPrefix(filepath.Base(args[0]), "python") {
+		return false
+	}
+	i := slices.Index(args, "serve")
+	return i >= 2 && strings.HasSuffix(args[i-1], "/install/launcher.py")
+}
+
+type liveMetalUsage struct{ gpu, footprint, compressed int }
+
+func splashMemory(ctx context.Context, base string) (liveMetalUsage, bool) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(base, "/")+"/status", nil)
+	if err != nil {
+		return liveMetalUsage{}, false
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return liveMetalUsage{}, false
+	}
+	defer resp.Body.Close()
+	var s struct {
+		Memory struct {
+			Current *int64 `json:"current_bytes"`
+		} `json:"memory_actual"`
+		Governor struct {
+			Host struct {
+				Footprint  int64  `json:"phys_footprint_bytes"`
+				Compressed *int64 `json:"compressed_bytes"`
+			} `json:"host_telemetry"`
+		} `json:"memory_governor"`
+	}
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&s) != nil {
+		return liveMetalUsage{}, false
+	}
+	gpu, host := s.Memory.Current, s.Governor.Host
+	if gpu == nil || *gpu < 0 || host.Footprint <= 0 || host.Compressed == nil || *host.Compressed < 0 || *host.Compressed > host.Footprint {
+		return liveMetalUsage{}, false
+	}
+	return liveMetalUsage{gpu: int(*gpu >> 20), footprint: int(host.Footprint >> 20), compressed: int(*host.Compressed >> 20)}, true
+}
+
 func (m *metalCapacity) monitor(ctx context.Context) {
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
@@ -337,18 +426,35 @@ func (m *metalCapacity) monitor(ctx context.Context) {
 				continue
 			}
 			args, err := model.SanitizedCommand()
-			if err != nil || len(args) == 0 || filepath.Base(args[0]) != "mlx-serve" {
+			if err != nil {
 				continue
 			}
+			var usage liveMetalUsage
+			var ok bool
 			probe, cancel := context.WithTimeout(ctx, time.Second)
-			active, ok := mlxActive(probe, model.Proxy)
+			switch {
+			case isMLXServe(args):
+				usage.gpu, ok = mlxActive(probe, model.Proxy)
+			case isSplashServe(args):
+				usage, ok = splashMemory(probe, model.Proxy)
+			}
 			cancel()
+			if !ok {
+				continue
+			}
 			m.mu.Lock()
 			l, exists := m.loads[id]
-			if now := m.processes[id].Status(); ok && exists && m.loading == "" && now.State == process.StateReady && now.ReadySince == status.ReadySince {
-				l.host = max(0, l.host+active-l.gpu)
-				l.gpu = active
-				l.reservation = max(m.minimum[id], active, l.host)
+			if now := m.processes[id].Status(); exists && m.loading == "" && now.State == process.StateReady && now.ReadySince == status.ReadySince {
+				if usage.footprint > 0 {
+					// Compressed pages are charged at original size. Do not credit that full size as free RAM.
+					l.host, l.measured = usage.footprint-usage.compressed, true
+				} else {
+					l.host = max(0, l.host+usage.gpu-l.gpu)
+				}
+				l.gpu = usage.gpu
+				if m.minimum[id] > 0 || !l.exclusive {
+					l.reservation = max(m.minimum[id], usage.gpu, l.host)
+				}
 				m.loads[id] = l
 			}
 			m.mu.Unlock()
@@ -443,7 +549,11 @@ func (r *Matrix) MetalCapacity() (float64, map[string]float64, map[string]float6
 	used, reserved := map[string]float64{}, map[string]float64{}
 	for id, load := range m.loads {
 		if m.processes[id].State() == process.StateReady {
-			used[id] = (float64(max(0, load.host-load.gpu)) + float64(load.gpu)*wiredShare) / mibPerGiB
+			if load.measured {
+				used[id] = float64(load.host) / mibPerGiB
+			} else {
+				used[id] = (float64(max(0, load.host-load.gpu)) + float64(load.gpu)*wiredShare) / mibPerGiB
+			}
 		}
 	}
 	for id, n := range weights {
