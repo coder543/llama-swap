@@ -62,6 +62,7 @@ type Server struct {
 
 	startup       *startupTimings
 	startupCancel context.CancelFunc
+	llamaChat     *llamaChat
 
 	// tools is the MCP tool surface served at /api/mcp. Providers are
 	// aggregated here rather than enumerated in the handler, so a future
@@ -273,6 +274,12 @@ func New(cfg config.Config, logs *logmon.Group, perfMon *perf.Monitor, st store.
 		return nil, fmt.Errorf("building the MCP tool registry: %w", err)
 	}
 	s.tools = tools
+	if cfg.Upstream.LlamaChat != nil {
+		s.llamaChat, err = newLlamaChat(*cfg.Upstream.LlamaChat, local, logs.ProxyLogs)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	s.routes()
 	s.startPreload()
@@ -621,6 +628,11 @@ func (s *Server) Shutdown(timeout time.Duration) error {
 	// a provider holds upstream connections or subprocesses.
 	if err := s.tools.Shutdown(timeout); err != nil {
 		errs = append(errs, err)
+	}
+	if s.llamaChat != nil {
+		if err := s.llamaChat.close(); err != nil {
+			errs = append(errs, err)
+		}
 	}
 
 	for _, rt := range []router.Router{s.local, s.peer} {

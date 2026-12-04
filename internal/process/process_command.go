@@ -868,6 +868,18 @@ func (p *ProcessCommand) Status() Status {
 	return Status{State: StateStopped}
 }
 
+type upstreamHandlerKey struct{}
+
+type upstreamHandler struct {
+	modelID string
+	serve   func(http.ResponseWriter, *http.Request, http.Handler)
+}
+
+// WithUpstreamHandler substitutes a handler after the named model is admitted.
+func WithUpstreamHandler(ctx context.Context, modelID string, serve func(http.ResponseWriter, *http.Request, http.Handler)) context.Context {
+	return context.WithValue(ctx, upstreamHandlerKey{}, upstreamHandler{modelID, serve})
+}
+
 func (p *ProcessCommand) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	fn := p.handler.Load()
 	if fn == nil {
@@ -885,5 +897,9 @@ func (p *ProcessCommand) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			p.inflight.Add(-1)
 		})
 	}()
+	if override, ok := r.Context().Value(upstreamHandlerKey{}).(upstreamHandler); ok && override.modelID == p.id {
+		override.serve(w, r, *fn)
+		return
+	}
 	(*fn)(w, r)
 }

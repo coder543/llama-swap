@@ -308,6 +308,9 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 	if err := ValidatePeerNamespace(config); err != nil {
 		return Config{}, err
 	}
+	if _, exists := config.Models[LlamaChatProcessID]; config.Upstream.LlamaChat != nil && exists {
+		return Config{}, fmt.Errorf("model name %q is reserved by upstream.llamaChat", LlamaChatProcessID)
+	}
 
 	if err := validateSelectors(config); err != nil {
 		return Config{}, err

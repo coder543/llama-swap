@@ -261,6 +261,11 @@ tailcat:
 # - recommended to only use in special use cases. Leaving it as the
 #   default will typically be the best experience
 upstream:
+  # Optionally serve Llama Chat assets from one model-free local llama-server.
+  # llamaChat:
+  #   cmd: /path/to/llama-server --host 127.0.0.1 --port 19391 --models-dir /path/to/empty --no-models-autoload --offline --ui
+  #   proxy: http://127.0.0.1:19391
+
   # ignorePaths: list of RE2 compatible regular expressions
   # - default: (see below)
   # - any request to a path matching any of the regular expressions

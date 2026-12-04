@@ -16,3 +16,9 @@ swap; it does not configure a fallback OpenAI service for unmatched requests.
 Use RE2-compatible expressions and keep the default static-asset patterns
 unless a client needs different paths. Check logs to distinguish an ignored
 path from a model-routing request.
+
+Set `upstream.llamaChat` to share the embedded Llama Chat UI across local
+model pages. Configure `cmd` to start a model-free `llama-server` and set
+`proxy` to its HTTP loopback address. The process starts with the first local
+model and stops after the last local model unloads. The model's own upstream
+continues to handle API requests.

@@ -945,6 +945,22 @@
             "type": "object",
             "description": "Controls behaviour of the /upstream passthrough endpoint. Recommended to only use in special use cases; leaving it as the default will typically be the best experience.",
             "properties": {
+                "llamaChat": {
+                    "type": "object",
+                    "description": "Optional model-free llama-server that provides shared Llama Chat assets for local model pages.",
+                    "properties": {
+                        "cmd": {
+                            "type": "string",
+                            "description": "Command that starts the model-free llama-server."
+                        },
+                        "proxy": {
+                            "type": "string",
+                            "description": "HTTP loopback URL with a port for the Llama Chat process."
+                        }
+                    },
+                    "required": ["cmd", "proxy"],
+                    "additionalProperties": false
+                },
                 "ignorePaths": {
                     "type": "array",
                     "items": {

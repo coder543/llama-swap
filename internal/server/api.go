@@ -510,6 +510,11 @@ func (s *Server) handleUpstream(w http.ResponseWriter, r *http.Request) {
 	// Pin the resolved model so the router skips body/query extraction.
 	*r = *r.WithContext(swaputil.SetContext(r.Context(), swaputil.ReqContextData{Model: searchName, ModelID: modelID, Metadata: make(map[string]string)}))
 
+	chatAsset := s.llamaChat != nil && s.local.Handles(modelID) && isLlamaChatAsset(r)
+	if chatAsset {
+		*r = *r.WithContext(process.WithUpstreamHandler(r.Context(), modelID, s.llamaChat.serve))
+	}
+
 	// If the path matches an upstream.ignorePaths entry and the model is
 	// not already loaded, refuse the request without triggering a swap. The
 	// server was not able to process the response because the model was not
