@@ -27,8 +27,9 @@ type TokenMetrics = store.TokenMetrics
 type ActivityLogEntry = store.ActivityLogEntry
 
 const (
-	maxConcurrentReasoningUpdates = 4
-	maxPendingReasoningUpdates    = 64
+	maxConcurrentReasoningUpdates   = 4
+	maxPendingReasoningUpdates      = 64
+	promptTimingIncludesCacheHeader = "X-Llama-Swap-Prompt-Timing-Includes-Cache"
 )
 
 type reasoningUpdate struct {
@@ -358,6 +359,7 @@ func (mp *metricsMonitor) record(modelID string, r *http.Request, recorder *resp
 			tm.DurationMs = parsed.DurationMs
 			reasoningTokensReported = parsed.reasoningTokensReported
 			applyObservedStreamingSpeeds(&tm, recorder.StartTime(), recorder.FirstWriteTime(), recorder.LastWriteTime())
+			tm.Tokens.InputTokens = parsed.promptTokens(recorder.promptTimingIncludesCache)
 		}
 	} else if gjson.ValidBytes(body) {
 		parsed := gjson.ParseBytes(body)
@@ -368,6 +370,7 @@ func (mp *metricsMonitor) record(modelID string, r *http.Request, recorder *resp
 				mp.logger.Warnf("error parsing metrics: %v, path=%s, recording minimal metrics", err, r.URL.Path)
 			} else {
 				tm.Tokens = parsedMetrics.Tokens
+				tm.Tokens.InputTokens = parsedMetrics.promptTokens(recorder.promptTimingIncludesCache)
 				tm.DurationMs = parsedMetrics.DurationMs
 				reasoningTokensReported = parsedMetrics.reasoningTokensReported
 			}
@@ -583,6 +586,14 @@ func extractUsageTokens(usage gjson.Result) usageTokenCounts {
 type parsedActivity struct {
 	ActivityLogEntry
 	reasoningTokensReported bool
+	promptTimingReported    bool
+}
+
+func (a parsedActivity) promptTokens(promptTimingIncludesCache bool) int {
+	if promptTimingIncludesCache && a.promptTimingReported && a.Tokens.CachedTokens >= 0 && a.Tokens.CachedTokens <= a.Tokens.InputTokens {
+		return a.Tokens.InputTokens - a.Tokens.CachedTokens
+	}
+	return a.Tokens.InputTokens
 }
 
 func processStreamingResponse(modelID string, start time.Time, body []byte) (parsedActivity, error) {
@@ -783,6 +794,7 @@ func buildMetrics(
 			DurationMs: durationMs,
 		},
 		reasoningTokensReported: reasoningTokensReported,
+		promptTimingReported:    timings.Get("prompt_n").Type == gjson.Number && timings.Get("cache_n").Type == gjson.Number,
 	}
 }
 
@@ -848,13 +860,14 @@ func filterAcceptEncoding(acceptEncoding string) string {
 // it for metrics parsing. Status defaults to 200 until WriteHeader is called.
 type responseBodyCopier struct {
 	http.ResponseWriter
-	body        *bytes.Buffer
-	tee         io.Writer
-	status      int
-	wroteHeader bool
-	start       time.Time
-	firstWrite  time.Time
-	lastWrite   time.Time
+	body                      *bytes.Buffer
+	tee                       io.Writer
+	status                    int
+	wroteHeader               bool
+	promptTimingIncludesCache bool
+	start                     time.Time
+	firstWrite                time.Time
+	lastWrite                 time.Time
 }
 
 func newBodyCopier(w http.ResponseWriter) *responseBodyCopier {
@@ -892,6 +905,8 @@ func (w *responseBodyCopier) WriteHeader(statusCode int) {
 	}
 	w.wroteHeader = true
 	w.status = statusCode
+	w.promptTimingIncludesCache = w.Header().Get(promptTimingIncludesCacheHeader) == "1"
+	w.Header().Del(promptTimingIncludesCacheHeader)
 	w.ResponseWriter.WriteHeader(statusCode)
 }
 

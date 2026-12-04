@@ -229,6 +229,42 @@ func TestServer_MetricsMiddleware_OMLX(t *testing.T) {
 	}
 }
 
+func TestServer_MetricsMiddleware_PromptTimingIncludesCache(t *testing.T) {
+	const fullTiming = `{"timings":{"prompt_n":4118,"cache_n":4096,"predicted_n":16,"prompt_per_second":617}}`
+	const browserTiming = `{"timings":{"prompt_n":22,"cache_n":4096,"predicted_n":16,"prompt_per_second":617}}`
+	const usageOnly = `{"usage":{"input_tokens":22,"cache_read_input_tokens":4096,"output_tokens":16}}`
+	for _, tc := range []struct {
+		name, body, contentType string
+		marked                  bool
+	}{
+		{"native JSON", fullTiming, "application/json", true},
+		{"native stream without usage", "data: " + fullTiming + "\n\ndata: [DONE]\n\n", "text/event-stream", true},
+		{"browser stream", "data: " + browserTiming + "\n\ndata: [DONE]\n\n", "text/event-stream", false},
+		{"usage without timings", usageOnly, "application/json", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mm := newTestMetricsMonitor(t, logmon.NewWriter(io.Discard), 10, 0)
+			cfg := config.Config{Models: map[string]config.ModelConfig{"m": {}}}
+			handler := chain.New(CreateMetricsMiddleware(mm, cfg)).ThenFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", tc.contentType)
+				if tc.marked {
+					w.Header().Set(promptTimingIncludesCacheHeader, "1")
+				}
+				io.WriteString(w, tc.body)
+			})
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, chatRequest("m"))
+			require.Equal(t, http.StatusOK, w.Code)
+			require.Equal(t, tc.body, w.Body.String())
+			require.Empty(t, w.Result().Header.Get(promptTimingIncludesCacheHeader))
+			entries := metricsEntries(t, mm)
+			require.Len(t, entries, 1)
+			require.Equal(t, 22, entries[0].Tokens.InputTokens)
+			require.Equal(t, 4096, entries[0].Tokens.CachedTokens)
+		})
+	}
+}
+
 // llama-server timings and TabbyAPI usage rates never appear together, but a
 // response carrying both must keep the timings-sourced rates.
 func TestServer_ParseMetrics_TabbyAPINotOverwrittenByTimings(t *testing.T) {
