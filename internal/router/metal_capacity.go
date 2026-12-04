@@ -198,18 +198,22 @@ func (m *metalCapacity) prepare(ctx context.Context, id string, args []string) (
 		}
 		env := append(os.Environ(), model.Env...)
 		extra := runtimeAllowance(args, env)
-		minSize, err := profile.Min.requiredMiB()
-		if err != nil {
-			return nil, err
-		}
-		// Auto prefers a context that fits the shared pool. With an exclusive
-		// load, its minimum context may itself exceed that pool.
-		fitBudget := room.shared
-		if room.alone {
-			fitBudget = max(fitBudget, minSize+extra.host)
+		pageable := pageableWeights(args, env)
+		fitPageable := room.alone && pageable
+		fitBudget := metalNeed{host: room.shared, gpu: room.shared}
+		if fitPageable {
+			// Use the launch check's budget for a lone mmap model.
+			fitBudget = room.physical
+		} else if room.alone {
+			minSize, err := profile.Min.requiredMiB()
+			if err != nil {
+				return nil, err
+			}
+			minimum := max(room.shared, minSize+extra.host)
+			fitBudget = metalNeed{host: minimum, gpu: minimum}
 		}
 		originalLen := len(args)
-		args, err = fitMetalContext(ctx, args, model.Env, profile, fitBudget, extra.host)
+		args, err = fitMetalContext(ctx, args, model.Env, profile, fitBudget, extra, fitPageable)
 		if err != nil {
 			return nil, err
 		}
@@ -226,7 +230,7 @@ func (m *metalCapacity) prepare(ctx context.Context, id string, args []string) (
 			return nil, err
 		}
 		shared = max(hint, size+extra.host)
-		physical, err = chosen.requirement(pageableWeights(args, env))
+		physical, err = chosen.requirement(pageable)
 		if err != nil {
 			return nil, err
 		}

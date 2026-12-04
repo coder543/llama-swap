@@ -78,7 +78,7 @@ Set `matrix.dynamicMemory: true` with a cgo-enabled Apple Silicon build. The con
 
 For `llama-server`, use a release supporting the router measurement worker. Omit the context option to enable Auto, and use `--fit-ctx` to specify the minimum. The router measures the configured command and reduces Auto context to fit alongside resident models. Projector and separate draft files contribute to the startup allowance. The optional `memory` hint can raise the reservation. MLX-Serve reports its live allocator through `/props`. Give it a hint covering weights and desired cache growth to permit co-residency. A runtime without a preflight estimate or hint takes the entire pool for its lifetime.
 
-Any model whose reservation exceeds the shared pool can run alone. The scheduler waits for active requests and evicts idle siblings. An exclusive llama.cpp load must fit its projected Metal allocations and unified memory after the host reserve. Under normal memory pressure macOS can reclaim pageable memory. Auto still targets the shared budget whenever its minimum context fits.
+Any model whose reservation exceeds the shared pool can run alone. The scheduler waits for active requests and evicts idle siblings. An exclusive llama.cpp load must fit its projected Metal allocations and unified memory after the host reserve. When a llama.cpp model runs alone with lazy mmap loading, Auto uses that same physical budget and excludes pageable host weights. Co-resident models fit against the shared pool.
 
 ### Local GGUF discovery
 

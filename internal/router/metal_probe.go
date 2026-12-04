@@ -96,39 +96,57 @@ func probeMetalModel(ctx context.Context, args, env []string) (metalProfile, err
 
 // Confirm each candidate with the actual graph planner. Compute buffers do
 // not necessarily grow linearly with context.
-func fitMetalContext(ctx context.Context, args, env []string, profile metalProfile, budget, extra int) ([]string, error) {
-	lo, err := profile.Min.requiredMiB()
+func fitMetalContext(ctx context.Context, args, env []string, profile metalProfile, budget, extra metalNeed, pageable bool) ([]string, error) {
+	lo, err := profile.Min.requirement(pageable)
 	if err != nil {
 		return nil, err
 	}
-	hi, err := profile.Max.requiredMiB()
+	hi, err := profile.Max.requirement(pageable)
 	if err != nil {
 		return nil, err
 	}
-	if hi+extra <= budget {
+	budget.host -= extra.host
+	budget.gpu -= extra.gpu
+	fits := func(need metalNeed) bool {
+		return need.host <= budget.host && need.gpu <= budget.gpu
+	}
+	if fits(hi) {
 		if profile.Min.Context == profile.Max.Context && hasContextOption(args) {
 			return args, nil
 		}
 		return append(append([]string{}, args...), "--ctx-size", strconv.Itoa(profile.Max.Context)), nil
 	}
-	if lo+extra > budget || profile.Min.Context >= profile.Max.Context {
-		return nil, fmt.Errorf("%w: model requires at least %d MiB including runtime allowance, %d MiB available", swaputil.ErrInsufficientMemory, lo+extra, budget)
+	measure := func(nCtx int) (metalNeed, error) {
+		candidate := append(append([]string{}, args...), "--ctx-size", strconv.Itoa(nCtx))
+		got, err := probeMetalModel(ctx, candidate, env)
+		if err != nil {
+			return metalNeed{}, err
+		}
+		return got.Max.requirement(pageable)
+	}
+	// The reported minimum uses the original placement. Let llama-server
+	// fit device placement at that context before rejecting a lone load.
+	if pageable && !fits(lo) && profile.Min.Context < profile.Max.Context {
+		lo, err = measure(profile.Min.Context)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if !fits(lo) || profile.Min.Context >= profile.Max.Context {
+		return nil, fmt.Errorf("%w: model requires at least %d MiB unified and %d MiB Metal, with %d and %d MiB available after runtime allowance",
+			swaputil.ErrInsufficientMemory, lo.host, lo.gpu, budget.host, budget.gpu)
 	}
 	best := profile.Min.Context
 	upper := profile.Max.Context
-	budget -= min(128, budget-(lo+extra))
+	budget.host -= min(128, budget.host-lo.host)
+	budget.gpu -= min(128, budget.gpu-lo.gpu)
 	for upper-best > 1024 {
 		candidate := ((best + upper) / 2) / 256 * 256
-		candidateArgs := append(append([]string{}, args...), "--ctx-size", strconv.Itoa(candidate))
-		got, err := probeMetalModel(ctx, candidateArgs, env)
+		need, err := measure(candidate)
 		if err != nil {
 			return nil, err
 		}
-		mib, err := got.Max.requiredMiB()
-		if err != nil {
-			return nil, err
-		}
-		if mib+extra <= budget {
+		if fits(need) {
 			best = candidate
 		} else {
 			upper = candidate

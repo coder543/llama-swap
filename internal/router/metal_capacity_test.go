@@ -81,14 +81,40 @@ func TestMetalCapacity_FixedContextAndPageableWeights(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(row), &profile.Min))
 	profile.Max = profile.Min
 	args := []string{"server", "--ctx-size", "16384"}
-	got, err := fitMetalContext(context.Background(), args, nil, profile, 15, 0)
+	got, err := fitMetalContext(context.Background(), args, nil, profile, metalNeed{host: 15, gpu: 15}, metalNeed{}, false)
 	require.NoError(t, err)
 	require.Equal(t, args, got)
-	_, err = fitMetalContext(context.Background(), args, nil, profile, 9, 0)
+	_, err = fitMetalContext(context.Background(), args, nil, profile, metalNeed{host: 9, gpu: 9}, metalNeed{}, false)
 	require.Error(t, err)
 	size, err := profile.Max.requirement(true)
 	require.NoError(t, err)
 	require.Equal(t, metalNeed{host: 10, gpu: 10}, size)
+}
+
+func TestMetalCapacity_AutoFitPageableHostWeights(t *testing.T) {
+	var profile metalProfile
+	const min = `{"n_ctx":131072,"devices":[{"kind":"device","model":26843545600,"context":2147483648,"total":64424509440},{"kind":"host","model":21474836480,"compute":536870912}]}`
+	const max = `{"n_ctx":524288,"devices":[{"kind":"device","model":26843545600,"context":8589934592,"total":64424509440},{"kind":"host","model":21474836480,"compute":1073741824}]}`
+	require.NoError(t, json.Unmarshal([]byte(min), &profile.Min))
+	require.NoError(t, json.Unmarshal([]byte(max), &profile.Max))
+	args := []string{"llama-server", "--load-mode", "mmap", "--lazy-mode", "on"}
+	allowance := metalNeed{host: 1024, gpu: 1024}
+	budget := metalNeed{host: 48 * 1024, gpu: 35 * 1024}
+	got, err := fitMetalContext(context.Background(), args, nil, profile, budget, allowance, true)
+	require.NoError(t, err)
+	require.Equal(t, append(args, "--ctx-size", "524288"), got)
+
+	_, err = fitMetalContext(context.Background(), args, nil, profile, budget, allowance, false)
+	require.ErrorIs(t, err, swaputil.ErrInsufficientMemory)
+
+	// At a fixed context, pageable model bytes do not waive either limit.
+	profile.Min = profile.Max
+	budget.gpu = 34*1024 - 1
+	_, err = fitMetalContext(context.Background(), args, nil, profile, budget, allowance, true)
+	require.ErrorIs(t, err, swaputil.ErrInsufficientMemory)
+	budget = metalNeed{host: 35*1024 - 1, gpu: 35 * 1024}
+	_, err = fitMetalContext(context.Background(), args, nil, profile, budget, allowance, true)
+	require.ErrorIs(t, err, swaputil.ErrInsufficientMemory)
 }
 
 func TestMetalCapacity_PostEvictionWait(t *testing.T) {
