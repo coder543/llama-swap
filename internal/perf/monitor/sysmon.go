@@ -173,10 +173,10 @@ func cpuUsage(prev, cur []cpu.TimesStat, goos string) []float64 {
 		}
 	}
 	busy := func(t cpu.TimesStat) (total, busy float64) {
-		total = t.Total()
-		if goos == "linux" {
-			// guest time is counted in user time too
-			total -= t.Guest + t.GuestNice
+		total = t.User + t.System + t.Idle + t.Nice + t.Iowait + t.Irq + t.Softirq + t.Steal
+		// Linux already counts guest time in the user and nice totals.
+		if goos != "linux" {
+			total += t.Guest + t.GuestNice
 		}
 		return total, total - t.Idle - t.Iowait
 	}

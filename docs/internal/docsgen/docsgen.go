@@ -1,6 +1,6 @@
 // Package docsgen builds the files `go generate ./docs` copies into docs/
 // from elsewhere in the repository. The docs package embeds the copies, since
-// go:embed cannot reach files outside its own directory.
+// the go:embed directive cannot reach files outside its own directory.
 //
 // The config schema is not generated: docs/config-schema.json is the single
 // canonical copy, edited in place.

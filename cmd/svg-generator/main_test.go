@@ -26,7 +26,8 @@ func TestSVGGenerator_OutputIsValidXML(t *testing.T) {
 
 func TestSVGGenerator_IsDeterministic(t *testing.T) {
 	th := themes["hackers"]
-	if build(th, false) != build(th, false) {
+	first := build(th, false)
+	if first != build(th, false) {
 		t.Fatal("two builds differ")
 	}
 }

@@ -131,12 +131,11 @@ src:
 			\( \( -name '*.ts' ! -name '*.test.ts' \) -o -name '*.svelte' \) \) \) -print0; \
 	fi | tar -cf - --null -T - | tar -xf - -C $(SRC_DIR)
 
-# One target per GOOS/GOARCH pair. CGO is off so these cross compile on any
-# host, same as the release builds in .goreleaser.yaml. Intel Mac binaries are
-# not built here; GoReleaser publishes them.
+# Let Go enable cgo on native Apple Silicon builds for Metal memory
+# accounting. Cross-compiles from Linux use the non-Metal implementation.
 darwin-arm64: ui src
 	@echo "Building Darwin ARM64 binary..."
-	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -tags embed_ui,embed_src -ldflags="$(LDFLAGS)" -o $(BUILD_DIR)/$(APP_NAME)-darwin-arm64
+	GOOS=darwin GOARCH=arm64 go build -tags embed_ui,embed_src -ldflags="$(LDFLAGS)" -o $(BUILD_DIR)/$(APP_NAME)-darwin-arm64
 
 linux-amd64: ui src
 	@echo "Building Linux AMD64 binary..."

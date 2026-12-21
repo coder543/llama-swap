@@ -2,7 +2,7 @@
 // docbot's code__* tools. See the docbot package documentation.
 //
 // Run it from a module that requires llama-swap, usually through
-// go:generate. It archives the llama-swap version that module's go.mod
+// a go:generate directive. It archives the llama-swap version that module's go.mod
 // selects, or the directory given with -dir.
 package main
 
