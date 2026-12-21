@@ -70,6 +70,12 @@ func TestStore_ReasoningSchemaUpgrade(t *testing.T) {
 				require.NoError(t, err)
 				require.Len(t, page.Data, 1)
 				tokens := page.Data[0].Tokens
+				stats, err := st.Activity().Stats(ctx, store.ActivityStatsQuery{})
+				require.NoError(t, err)
+				require.Equal(t, tokens.GeneratedTokens, stats.TotalGeneratedTokens)
+				require.Equal(t, tokens.OutputTokens, stats.TotalOutputTokens)
+				require.Equal(t, tokens.ReasoningTokens, stats.TotalReasoningTokens)
+				require.Equal(t, 1, page.Total)
 				require.Equal(t, 42, tokens.GeneratedTokens)
 				if tc.private {
 					require.Equal(t, 12, tokens.ReasoningTokens)

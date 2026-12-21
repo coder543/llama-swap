@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mostlygeek/llama-swap/internal/store"
@@ -16,6 +18,24 @@ import (
 // table.
 type activityRepository struct {
 	db *sql.DB
+
+	// Cache just the two small histograms, never the full request history.
+	histMu     sync.Mutex
+	histograms *activityHistograms
+}
+
+type activityHistograms struct {
+	revision           int64
+	prompt, generation *store.HistogramData
+}
+
+func cloneHistogram(h *store.HistogramData) *store.HistogramData {
+	if h == nil {
+		return nil
+	}
+	clone := *h
+	clone.Bins = slices.Clone(h.Bins)
+	return &clone
 }
 
 var _ store.ActivityRepository = (*activityRepository)(nil)
@@ -92,8 +112,12 @@ func (r *activityRepository) List(ctx context.Context, query store.ActivityQuery
 	offset := (query.Page - 1) * query.Limit
 
 	where, args := activityWhere(query.ActivityFilter)
+	countSQL := `SELECT row_count FROM activity_totals`
+	if where != "" {
+		countSQL = `SELECT COUNT(*) FROM activity` + where
+	}
 	var total int
-	if err := r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM activity`+where, args...).Scan(&total); err != nil {
+	if err := r.db.QueryRowContext(ctx, countSQL, args...).Scan(&total); err != nil {
 		return store.ActivityPage{}, fmt.Errorf("count activity: %w", err)
 	}
 
@@ -133,32 +157,61 @@ func (r *activityRepository) List(ctx context.Context, query store.ActivityQuery
 }
 
 func (r *activityRepository) Stats(ctx context.Context, query store.ActivityStatsQuery) (store.ActivityStats, error) {
-	filter := store.ActivityFilter{}
-	if model := strings.TrimSpace(query.Model); model != "" {
-		filter.Models = []string{model}
+	model := strings.TrimSpace(query.Model)
+	if model == "" {
+		// Coalesce concurrent requests, including the sort after releasing SQLite.
+		r.histMu.Lock()
+		defer r.histMu.Unlock()
 	}
-	where, args := activityWhere(filter)
-	row := r.db.QueryRowContext(ctx, `
-		SELECT
-			COALESCE(MAX(id), 0),
-			COALESCE(SUM(input_tokens), 0),
-			COALESCE(SUM(generated_tokens), 0),
-			COALESCE(SUM(reasoning_tokens), 0),
-			COALESCE(SUM(output_tokens), 0),
-			COALESCE(SUM(CASE WHEN cache_tokens > 0 THEN cache_tokens ELSE 0 END), 0)
-		FROM activity`+where, args...)
+
+	// Read totals and speeds at one revision, even when another connection
+	// writes to the same file. Release the connection before sorting.
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return store.ActivityStats{}, fmt.Errorf("begin activity stats: %w", err)
+	}
+	defer tx.Rollback()
 
 	var stats store.ActivityStats
-	if err := row.Scan(&stats.TotalRequests, &stats.TotalInputTokens, &stats.TotalGeneratedTokens, &stats.TotalReasoningTokens, &stats.TotalOutputTokens, &stats.TotalCacheTokens); err != nil {
+	var revision int64
+	where, args := activityWhere(store.ActivityFilter{Models: []string{model}})
+	totalsSQL := `
+		SELECT (SELECT COALESCE(MAX(id), 0) FROM activity),
+		       input_tokens, generated_tokens, reasoning_tokens, output_tokens,
+		       cache_tokens, speed_revision
+		FROM activity_totals`
+	if model != "" {
+		totalsSQL = `
+			SELECT COALESCE(MAX(id), 0), COALESCE(SUM(input_tokens), 0),
+			       COALESCE(SUM(generated_tokens), 0), COALESCE(SUM(reasoning_tokens), 0),
+			       COALESCE(SUM(output_tokens), 0), COALESCE(SUM(MAX(cache_tokens, 0)), 0), 0
+			FROM activity` + where
+	}
+	err = tx.QueryRowContext(ctx, totalsSQL, args...).Scan(
+		&stats.TotalRequests, &stats.TotalInputTokens, &stats.TotalGeneratedTokens,
+		&stats.TotalReasoningTokens, &stats.TotalOutputTokens, &stats.TotalCacheTokens, &revision)
+	if err != nil {
 		return store.ActivityStats{}, fmt.Errorf("activity stats: %w", err)
 	}
 
-	promptValues, genValues, err := r.speedValues(ctx, where, args)
+	if model == "" && r.histograms != nil && r.histograms.revision == revision {
+		stats.PromptHistogram = cloneHistogram(r.histograms.prompt)
+		stats.GenerationHistogram = cloneHistogram(r.histograms.generation)
+		return stats, nil
+	}
+	promptValues, genValues, err := speedValues(ctx, tx, where, args)
 	if err != nil {
 		return store.ActivityStats{}, err
 	}
+	if err := tx.Commit(); err != nil {
+		return store.ActivityStats{}, fmt.Errorf("finish activity stats: %w", err)
+	}
+
 	stats.PromptHistogram = store.NewHistogram(promptValues)
 	stats.GenerationHistogram = store.NewHistogram(genValues)
+	if model == "" {
+		r.histograms = &activityHistograms{revision, cloneHistogram(stats.PromptHistogram), cloneHistogram(stats.GenerationHistogram)}
+	}
 	return stats, nil
 }
 
@@ -195,14 +248,14 @@ func (r *activityRepository) UpdateReasoningTokens(ctx context.Context, id, reas
 // speedValues reads both histogram source columns in a single scan. Zero
 // values mean the speed was not reported and are excluded per column. No
 // ORDER BY: store.NewHistogram sorts the values itself.
-func (r *activityRepository) speedValues(ctx context.Context, where string, args []any) (prompt, gen []float64, err error) {
+func speedValues(ctx context.Context, tx *sql.Tx, where string, args []any) (prompt, gen []float64, err error) {
 	filter := where
 	if filter == "" {
 		filter = ` WHERE prompt_per_second > 0 OR tokens_per_second > 0`
 	} else {
 		filter += ` AND (prompt_per_second > 0 OR tokens_per_second > 0)`
 	}
-	rows, err := r.db.QueryContext(ctx,
+	rows, err := tx.QueryContext(ctx,
 		`SELECT prompt_per_second, tokens_per_second FROM activity`+filter, args...)
 	if err != nil {
 		return nil, nil, fmt.Errorf("activity histogram: %w", err)

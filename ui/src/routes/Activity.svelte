@@ -21,6 +21,8 @@
 
   let rows = $state<ActivityLogEntry[]>([]);
   let stats = $state<ActivityStatsData | null>(null);
+  let statsFailed = $state(false);
+  let statsRevision: number | null = null;
   let page = $state(1);
   let limit = $state($storedPageSize);
   let sort = $state("id");
@@ -33,6 +35,23 @@
   let refreshTimer: ReturnType<typeof setTimeout> | null = null;
   let lastRefresh = 0;
 
+  // The cards cover all activity. Paging, sorting and filtering don't change
+  // them, and a slow response must never overwrite a newer revision.
+  async function refreshStats(revision: number) {
+    if (revision === statsRevision) return;
+    statsRevision = revision;
+    statsFailed = false;
+    try {
+      const data = await getActivityStats();
+      if (statsRevision === revision) stats = data;
+    } catch (error) {
+      if (statsRevision !== revision) return;
+      statsRevision = null;
+      statsFailed = true;
+      console.error("Failed to refresh activity stats:", error);
+    }
+  }
+
   async function refreshActivity() {
     if (refreshTimer !== null) {
       clearTimeout(refreshTimer);
@@ -40,20 +59,20 @@
     }
     lastRefresh = Date.now();
     const id = ++requestID;
+    const revision = $activityRevision;
+    seenRevision = revision;
     try {
-      const [activity, activityStats] = await Promise.all([
-        getActivity({ page, limit, sort, order, filters }),
-        // Stats stay unfiltered: the cards describe all recorded activity, not
-        // the current table view.
-        getActivityStats(),
-      ]);
+      // SQLite shares one connection. Fetch the page before the histogram
+      // scan so the table can render immediately, even on a cold database.
+      const activity = await getActivity({ page, limit, sort, order, filters });
       if (id !== requestID) return;
       rows = activity.data;
       total = activity.total;
       totalPages = activity.total_pages;
-      stats = activityStats;
     } catch (error) {
       console.error("Failed to refresh activity:", error);
+    } finally {
+      if (id === requestID) void refreshStats(revision);
     }
   }
 
@@ -119,6 +138,7 @@
 
   $effect(() => {
     return () => {
+      requestID++;
       if (refreshTimer !== null) clearTimeout(refreshTimer);
     };
   });
@@ -126,7 +146,7 @@
 
 <div class="p-2">
   <div class="mt-4 mb-4">
-    <ActivityStats {stats} />
+    <ActivityStats {stats} failed={statsFailed} />
   </div>
 
   {#if $capacityTotal > 0 || $dynamicCapacity}

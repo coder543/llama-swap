@@ -8,9 +8,10 @@
 
   interface Props {
     stats: ActivityStatsData | null;
+    failed: boolean;
   }
 
-  let { stats }: Props = $props();
+  let { stats, failed }: Props = $props();
 
   const nf = new Intl.NumberFormat();
   const histogramCollapsed = persistentStore<boolean>("activity-histogram-collapsed", false);
@@ -30,11 +31,13 @@
       <X />
     {/if}
   </Button>
-  {#if !$histogramCollapsed}
+  {#if !$histogramCollapsed && (stats || !failed)}
     <div class="mb-3 flex flex-col gap-6 sm:flex-row">
       <div class="w-full min-w-0 sm:w-1/2">
         <div class="text-muted-foreground mb-1 text-sm font-medium">Prompt Processing</div>
-        {#if stats?.prompt_histogram}
+        {#if !stats}
+          <div class="mt-2 aspect-[1200/250] rounded bg-muted"></div>
+        {:else if stats.prompt_histogram}
           <TokenHistogram
             data={stats.prompt_histogram}
             unit="prompt tokens/sec"
@@ -46,7 +49,9 @@
       </div>
       <div class="w-full min-w-0 sm:w-1/2">
         <div class="text-muted-foreground mb-1 text-sm font-medium">Token Generation</div>
-        {#if stats?.gen_histogram}
+        {#if !stats}
+          <div class="mt-2 aspect-[1200/250] rounded bg-muted"></div>
+        {:else if stats.gen_histogram}
           <TokenHistogram data={stats.gen_histogram} unit="tokens/sec" />
         {:else}
           <div class="text-muted-foreground py-6 text-center text-sm">No generation speed data yet</div>
@@ -54,32 +59,41 @@
       </div>
     </div>
   {/if}
-  <div class="grid grid-cols-5 gap-x-6 gap-y-1 text-sm">
-    <div class="text-muted-foreground text-xs uppercase tracking-wider">Requests</div>
-    <div class="text-muted-foreground text-xs uppercase tracking-wider">Cached</div>
-    <div class="text-muted-foreground text-xs uppercase tracking-wider">Processed</div>
-    <div class="text-muted-foreground text-xs uppercase tracking-wider">Generated</div>
-    <div class="text-muted-foreground text-xs uppercase tracking-wider">Output</div>
-    <div class="text-sm">
-      <span class="font-semibold">{nf.format(stats?.total_requests ?? 0)}</span> completed
+  {#if failed}
+    <div role="status" class="text-muted-foreground text-sm">Couldn’t refresh activity statistics.</div>
+  {/if}
+  {#if !stats}
+    {#if !failed}
+      <div role="status" class="text-muted-foreground text-sm py-3">Loading activity statistics…</div>
+    {/if}
+  {:else}
+    <div class="grid grid-cols-5 gap-x-6 gap-y-1 text-sm">
+      <div class="text-muted-foreground text-xs uppercase tracking-wider">Requests</div>
+      <div class="text-muted-foreground text-xs uppercase tracking-wider">Cached</div>
+      <div class="text-muted-foreground text-xs uppercase tracking-wider">Processed</div>
+      <div class="text-muted-foreground text-xs uppercase tracking-wider">Generated</div>
+      <div class="text-muted-foreground text-xs uppercase tracking-wider">Output</div>
+      <div class="text-sm">
+        <span class="font-semibold">{nf.format(stats.total_requests)}</span> completed
+      </div>
+      <div class="text-sm">
+        <span class="font-semibold">{nf.format(stats.total_cache_tokens)}</span> tokens
+      </div>
+      <div class="text-sm">
+        <span class="font-semibold">{nf.format(stats.total_input_tokens)}</span> tokens
+      </div>
+      <div class="text-sm">
+        <span class="font-semibold">{nf.format(stats.total_generated_tokens)}</span> tokens
+        {#if stats.total_reasoning_tokens > 0}
+          <span class="text-muted-foreground">
+            (<span class="text-amber-600 dark:text-amber-400">{nf.format(stats.total_reasoning_tokens)}</span>
+            reasoning)
+          </span>
+        {/if}
+      </div>
+      <div class="text-sm">
+        <span class="font-semibold">{nf.format(stats.total_output_tokens)}</span> tokens
+      </div>
     </div>
-    <div class="text-sm">
-      <span class="font-semibold">{nf.format(stats?.total_cache_tokens ?? 0)}</span> tokens
-    </div>
-    <div class="text-sm">
-      <span class="font-semibold">{nf.format(stats?.total_input_tokens ?? 0)}</span> tokens
-    </div>
-    <div class="text-sm">
-      <span class="font-semibold">{nf.format(stats?.total_generated_tokens ?? 0)}</span> tokens
-      {#if (stats?.total_reasoning_tokens ?? 0) > 0}
-        <span class="text-muted-foreground">
-          (<span class="text-amber-600 dark:text-amber-400">{nf.format(stats?.total_reasoning_tokens ?? 0)}</span>
-          reasoning)
-        </span>
-      {/if}
-    </div>
-    <div class="text-sm">
-      <span class="font-semibold">{nf.format(stats?.total_output_tokens ?? 0)}</span> tokens
-    </div>
-  </div>
+  {/if}
 </Card.Root>
