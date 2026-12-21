@@ -48,7 +48,7 @@
   const ratioCards = [
     { key: "cache", title: "Cache hit rate", subtitle: "Share of reported input tokens served from cache", numerator: "cached", denominator: "input tokens" },
     { key: "draft", title: "Speculative decoding acceptance", subtitle: "Share of reported draft tokens the model kept", numerator: "accepted", denominator: "draft tokens" },
-    { key: "reasoning", title: "Reasoning share of output", subtitle: "Share of reported output tokens used for reasoning", numerator: "reasoning", denominator: "output tokens" },
+    { key: "reasoning", title: "Reasoning share of generation", subtitle: "Share of reported generated tokens used for reasoning", numerator: "reasoning", denominator: "generated tokens" },
   ] as const;
 
   const ratioSeries = (key: Ratio, label: string): TimelineSeries[] => [{

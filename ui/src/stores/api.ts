@@ -2,6 +2,8 @@ import { writable, derived, get } from "svelte/store";
 import type {
   Model,
   ActivityPage,
+  RecordedActivityModel,
+  ActivityStatsData,
   ActivityDiagnostics,
   ActivityOverview,
   ActivityWindow,
@@ -23,9 +25,12 @@ import { appendActivityFilters, type ActivityFilters } from "../lib/activityFilt
 import { connectServerEvents } from "../lib/serverEvents";
 import { apiFetch } from "../lib/uiAuth";
 import { connectionState } from "./theme";
+import { sortModels } from "../lib/modelUtils";
 
 // Stores
 export const models = writable<Model[]>([]);
+export const dynamicCapacity = writable(false);
+export const capacityTotal = writable<number>(0);
 export const playgroundModels = writable<Model[]>([]);
 export const profiles = writable<Profile[]>([]);
 export const activeProfile = writable<string | null>(null);
@@ -80,6 +85,8 @@ export function enableAPIEvents(enabled: boolean): void {
   closeAPIEvents = undefined;
   if (!enabled) {
     connectionState.set("disconnected");
+    dynamicCapacity.set(false);
+    capacityTotal.set(0);
     activityRevision.set(0);
     inFlightRequests.set(0);
     inflightRequestEntries.set([]);
@@ -104,6 +111,8 @@ export function enableAPIEvents(enabled: boolean): void {
     inflightRequestEntries.set([]);
     uiConfig.set(defaultUIConfig());
     models.set([]);
+    dynamicCapacity.set(false);
+    capacityTotal.set(0);
     playgroundModelsRequest++;
     playgroundModelsRefreshQueued = false;
     playgroundModels.set([]);
@@ -127,16 +136,33 @@ export function enableAPIEvents(enabled: boolean): void {
 export function handleAPIEventMessage(data: string): void {
   const message = JSON.parse(data) as APIEventEnvelope;
   switch (message.type) {
+    case "capacity": {
+      const { total, dynamic, reservations, resident } = JSON.parse(message.data) as {
+        total: number;
+        dynamic?: boolean;
+        reservations?: Record<string, number>;
+        resident?: Record<string, number>;
+      };
+      if (dynamic && reservations) {
+        models.update((items) => items.map((m) => Object.hasOwn(reservations, m.id)
+          ? { ...m, memory: reservations[m.id], reservationGiB: reservations[m.id], residentGiB: resident && Object.hasOwn(resident, m.id) ? resident[m.id] : undefined }
+          : m));
+      }
+      dynamicCapacity.set(dynamic === true);
+      capacityTotal.set(Number.isFinite(total) && total > 0 ? total : 0);
+      break;
+    }
+
     case "modelStatus": {
       const receivedAt = Date.now();
-      const newModels = (JSON.parse(message.data) as Model[]).map((m) =>
-        m.uptimeMs !== undefined ? { ...m, readyAt: receivedAt - m.uptimeMs } : m,
-      );
-      // Sort models by name and id
-      newModels.sort((a, b) => {
-        return (a.name + a.id).localeCompare(b.name + b.id, undefined, { numeric: true });
-      });
-      models.set(newModels);
+      const newModels = (JSON.parse(message.data) as Model[]).map((m) => ({
+        ...m,
+        memory: m.reservationGiB ?? m.memory,
+        readyAt: m.uptimeMs !== undefined ? receivedAt - m.uptimeMs : undefined,
+        loadingStartedAt: m.state === "starting" && m.loadingElapsedMs !== undefined
+          ? receivedAt - m.loadingElapsedMs : undefined,
+      }));
+      models.set(sortModels(newModels));
       break;
     }
 
@@ -420,6 +446,19 @@ export async function refreshPeer(peerID: string): Promise<PeerStatus> {
     throw new Error(message || `Failed to refresh peer: ${response.status}`);
   }
   return await response.json() as PeerStatus;
+}
+
+export async function getRecordedActivityModels(): Promise<RecordedActivityModel[]> {
+  const response = await apiFetch("/api/metrics/models");
+  if (!response.ok) throw new Error(`Failed to fetch recorded activity models: ${response.status}`);
+  const data = await response.json();
+  return data.recorded_models ?? [];
+}
+
+export async function getActivityStats(): Promise<ActivityStatsData> {
+  const response = await apiFetch("/api/metrics/stats");
+  if (!response.ok) throw new Error(`Failed to fetch activity stats: ${response.status}`);
+  return await response.json();
 }
 
 export async function getActivityOverview(window: ActivityWindow, models: string[]): Promise<ActivityOverview> {

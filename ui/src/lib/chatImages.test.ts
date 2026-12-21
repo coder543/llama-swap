@@ -52,8 +52,9 @@ describe("appendImageFiles", () => {
     let images = ["existing-1", "existing-2", "existing-3"];
     const currentImages = () => images;
     const replaceImages = (next: string[]) => { images = next; };
-    const slow = Promise.withResolvers<string>();
-    const first = appendImageFiles([png("slow.png")], currentImages, replaceImages, () => slow.promise);
+    let resolveSlow!: (value: string) => void;
+    const slow = new Promise<string>((resolve) => { resolveSlow = resolve; });
+    const first = appendImageFiles([png("slow.png")], currentImages, replaceImages, () => slow);
     const second = appendImageFiles(
       [png("fast-1.png"), png("fast-2.png")],
       currentImages,
@@ -62,7 +63,7 @@ describe("appendImageFiles", () => {
     );
 
     await expect(second).resolves.toBeNull();
-    slow.resolve("slow.png");
+    resolveSlow("slow.png");
     await expect(first).resolves.toMatch(/Maximum 5 images/);
     expect(images).toEqual(["existing-1", "existing-2", "existing-3", "fast-1.png", "fast-2.png"]);
   });

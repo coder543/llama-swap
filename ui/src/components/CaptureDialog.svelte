@@ -4,6 +4,7 @@
   import * as Dialog from "$lib/components/ui/dialog/index.js";
   import * as Tabs from "$lib/components/ui/tabs/index.js";
   import { Trash2 } from "@lucide/svelte";
+  import { formatActivityPrompt } from "../lib/activityExport";
   import { copyText } from "../lib/clipboard";
   import { parseSSEChat, type SSEChat } from "../lib/captureSse";
   import {
@@ -217,10 +218,12 @@
     activity ? Object.entries(activity.metadata || {}) : [],
   );
   let tokenRows = $derived.by(() => {
-    const t = activity?.tokens;
-    if (!t) return [];
+    if (!activity?.tokens) return [];
+    const t = activity.tokens;
     const rows: [string, string][] = [
-      ["Input", formatTokenCount(t.input_tokens)],
+      ["Prompt", formatActivityPrompt(activity)],
+      ["Generated", formatTokenCount(t.generated_tokens)],
+      ["Reasoning", formatTokenCount(t.reasoning_tokens)],
       ["Output", formatTokenCount(t.output_tokens)],
     ];
     // Optional counts are only reported by some servers; the server uses -1

@@ -35,6 +35,10 @@ export interface Model {
   capabilities?: ModelCapabilities;
   modalities?: ModelModalities;
   context_length?: number;
+  // Configured capacity reservation, displayed as GB; not measured usage.
+  memory?: number;
+  reservationGiB?: number;
+  residentGiB?: number;
   // when the model last became ready (RFC 3339); only set while ready
   readySince?: string;
   // how long the model had been ready when the server sent this (ms)
@@ -47,6 +51,11 @@ export interface Model {
   loadingProgress?: number;
   // the loading step the upstream last reported; only set while starting
   loadingMessage?: string;
+  // Successful startup average and elapsed time reported by llama-swap.
+  estimatedLoadMs?: number;
+  loadingElapsedMs?: number;
+  // client-only anchor derived from loadingElapsedMs on status receipt
+  loadingStartedAt?: number;
   // selector-only fields from the v1/models llamaswap metadata
   strategy?: string;
   targets?: string[];
@@ -72,6 +81,10 @@ export interface TokenMetrics {
   /** Speculative decoding rounds; only some servers report it (-1 unknown). */
   draft_rounds: number;
   input_tokens: number;
+  /** All generated tokens, including reasoning. */
+  generated_tokens: number;
+  reasoning_tokens: number;
+  /** Visible output after subtracting known reasoning. */
   output_tokens: number;
   /** Server-reported phase durations in ms (-1 unknown). */
   prompt_ms: number;
@@ -212,7 +225,7 @@ export interface PerformanceResponse {
 }
 
 export interface APIEventEnvelope {
-  type: "modelStatus" | "logData" | "activity" | "inflight" | "uiConfig" | "profileChanged" | "pauseChanged" | "perfsys" | "perfgpu";
+  type: "modelStatus" | "capacity" | "logData" | "activity" | "inflight" | "uiConfig" | "profileChanged" | "pauseChanged" | "perfsys" | "perfgpu";
   data: string;
 }
 
@@ -222,6 +235,7 @@ export interface ActivityUsage {
   requests: number;
   http_errors: number;
   input_tokens: number;
+  /** The overview API uses output_tokens for all generated tokens. */
   output_tokens: number;
   cache_tokens: number;
   timed_input_tokens: number;
@@ -286,6 +300,27 @@ export interface ActivityDiagnostics {
   routes: ActivityStatusGroup[];
   tasks: ActivityStatusGroup[];
   recorded_models: RecordedActivityModel[];
+}
+
+export interface HistogramData {
+  bins: number[];
+  min: number;
+  max: number;
+  binSize: number;
+  p99: number;
+  p95: number;
+  p50: number;
+}
+
+export interface ActivityStatsData {
+  total_requests: number;
+  total_input_tokens: number;
+  total_generated_tokens: number;
+  total_reasoning_tokens: number;
+  total_output_tokens: number;
+  total_cache_tokens: number;
+  prompt_histogram: HistogramData | null;
+  gen_histogram: HistogramData | null;
 }
 
 export interface VersionInfo {

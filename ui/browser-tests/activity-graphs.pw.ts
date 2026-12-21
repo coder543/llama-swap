@@ -10,9 +10,9 @@ test("token throughput plots prefill and decode separately", async ({ page }) =>
   await expect(chart.getByText("600 t/s", { exact: true })).toBeVisible();
   await expect(chart.getByText("800 t/s", { exact: true })).toHaveCount(0);
   await expect(chart.locator("svg path[stroke-width='1.75'][style*='opacity: 1']")).toHaveCount(2);
-  await expect(throughput).toHaveAttribute("aria-valuetext", /Uncached input: 600 t\/s Output: 80 t\/s Cached input: 50 tokens/);
+  await expect(throughput).toHaveAttribute("aria-valuetext", /Uncached input: 600 t\/s Generated: 80 t\/s Cached input: 50 tokens/);
   await throughput.press("End");
-  await expect(throughput).toHaveAttribute("aria-valuetext", /Uncached input: No data Output: No data/);
+  await expect(throughput).toHaveAttribute("aria-valuetext", /Uncached input: No data Generated: No data/);
 
   await chart.getByRole("button", { name: "Totals" }).click();
   // Cache hit rate is a line on its own 0-100% axis over the stacked bars.
@@ -20,7 +20,7 @@ test("token throughput plots prefill and decode separately", async ({ page }) =>
   await expect(chart.getByText("100%", { exact: true })).toBeVisible();
   const totals = chart.getByRole("slider", { name: "Token usage by time" });
   await totals.press("Home");
-  await expect(totals).toHaveAttribute("aria-valuetext", /Uncached input: 150 Output: 60 Cache hit rate: 25% Cached input: 50 tokens/);
+  await expect(totals).toHaveAttribute("aria-valuetext", /Uncached input: 150 Generated: 60 Cache hit rate: 25% Cached input: 50 tokens/);
 });
 
 test("token usage legend toggles metrics on and off", async ({ page }) => {
@@ -28,7 +28,7 @@ test("token usage legend toggles metrics on and off", async ({ page }) => {
   const chart = page.locator('[data-slot="card"]').filter({ has: page.getByRole("heading", { name: "Token usage" }) });
   const totals = chart.getByRole("slider", { name: "Token usage by time" });
   const uncached = chart.getByRole("button", { name: "Uncached input", exact: true });
-  const output = chart.getByRole("button", { name: "Output", exact: true });
+  const output = chart.getByRole("button", { name: "Generated", exact: true });
   const cacheRate = chart.getByRole("button", { name: /Cache hit rate/ });
 
   // Uncached 150 + output 60 stack to 210, so the axis tops out at 240.

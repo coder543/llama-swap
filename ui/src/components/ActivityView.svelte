@@ -1,8 +1,8 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import { ChartNoAxesCombined, Table2 } from "@lucide/svelte";
-  import type { ActivityDiagnostics, ActivityLogEntry, ActivityOverview, ActivityWindow, RecordedActivityModel } from "../lib/types";
-  import { activityRevision, getActivity, getActivityDiagnostics, getActivityOverview, inflightRequestEntries } from "../stores/api";
+  import type { ActivityDiagnostics, ActivityLogEntry, ActivityStatsData, ActivityOverview, ActivityWindow, RecordedActivityModel } from "../lib/types";
+  import { activityRevision, getActivity, getActivityStats, getRecordedActivityModels, getActivityDiagnostics, getActivityOverview, inflightRequestEntries } from "../stores/api";
   import { connectionState } from "../stores/theme";
   import { persistentStore } from "../stores/persistent";
   import {
@@ -12,6 +12,7 @@
   } from "../lib/activityFilters";
   import ActivityGraphs from "./ActivityGraphs.svelte";
   import ActivityDiagnosticGraphs from "./ActivityDiagnosticGraphs.svelte";
+  import ActivityStats from "./ActivityStats.svelte";
   import ActivityTable from "./ActivityTable.svelte";
   import SegmentedControl from "./SegmentedControl.svelte";
   import ActivityModelFilter from "./ActivityModelFilter.svelte";
@@ -37,13 +38,17 @@
 
   const modelScope = $derived(modelId ? [modelId] : $selectedModels);
 
-  let tab = $state("graphs");
+  let tab = $state("table");
   let overview = $state<ActivityOverview | null>(null);
   let diagnostics = $state<ActivityDiagnostics | null>(null);
   let recordedModels = $state<RecordedActivityModel[]>([]);
+  let recordedRevision = -1;
   let graphError = $state(false);
   let graphPending = $state(false);
   let rows = $state<ActivityLogEntry[]>([]);
+  let stats = $state<ActivityStatsData | null>(null);
+  let statsFailed = $state(false);
+  let statsRevision: number | null = null;
   let page = $state(1);
   let limit = $state($storedPageSize);
   let sort = $state("id");
@@ -61,10 +66,40 @@
     refreshTimer = null;
   }
 
+  // Graphs already include historical models. In the table, defer this
+  // query until the user opens the filter so the first page stays fast.
+  async function refreshRecordedModels() {
+    const revision = $activityRevision;
+    if (recordedRevision === revision) return;
+    const models = await getRecordedActivityModels();
+    if (recordedRevision >= revision) return;
+    recordedModels = models;
+    recordedRevision = revision;
+  }
+
+  // The cards cover all activity. Paging, sorting and filtering don't change
+  // them, and a slow response must never overwrite a newer revision.
+  async function refreshStats(revision: number) {
+    if (revision === statsRevision) return;
+    statsRevision = revision;
+    statsFailed = false;
+    try {
+      const data = await getActivityStats();
+      if (statsRevision === revision) stats = data;
+    } catch (error) {
+      if (statsRevision !== revision) return;
+      statsRevision = null;
+      statsFailed = true;
+      console.error("Failed to refresh activity stats:", error);
+    }
+  }
+
   async function refreshActivity() {
     cancelScheduledRefresh();
     lastRefresh = Date.now();
     const id = ++requestID;
+    const revision = $activityRevision;
+    seenRevision = revision;
 
     if (tab !== "table") {
       graphPending = true;
@@ -76,6 +111,7 @@
         if ("prompt_sizes" in data) diagnostics = data;
         else overview = data;
         recordedModels = data.recorded_models;
+        recordedRevision = revision;
         graphError = false;
       } catch (error) {
         if (id !== requestID) return;
@@ -95,6 +131,9 @@
       totalPages = activity.total_pages;
     } catch (error) {
       if (id === requestID) console.error("Failed to refresh activity:", error);
+    } finally {
+      // Render the recent requests before starting the histogram scan.
+      if (!modelId && id === requestID) void refreshStats(revision);
     }
   }
 
@@ -143,9 +182,9 @@
 <Tabs.Root bind:value={tab} class="gap-4 pb-6">
   <div class="border-border flex flex-wrap items-center justify-between gap-x-4 gap-y-3 border-b pb-3">
     <Tabs.List aria-label="Activity views">
+      <Tabs.Trigger value="table"><Table2 class="size-4" /> Table</Tabs.Trigger>
       <Tabs.Trigger value="graphs"><ChartNoAxesCombined class="size-4" /> Graphs</Tabs.Trigger>
       <Tabs.Trigger value="diagnostics">Diagnostics</Tabs.Trigger>
-      <Tabs.Trigger value="table"><Table2 class="size-4" /> Table</Tabs.Trigger>
     </Tabs.List>
 
     <div class="flex flex-wrap items-center gap-2">
@@ -156,6 +195,7 @@
       {#if !modelId}
         <ActivityModelFilter
           {recordedModels}
+          onOpen={refreshRecordedModels}
           selected={$selectedModels}
           onChange={(next) => {
             selectedModels.set(next);
@@ -193,6 +233,12 @@
   </Tabs.Content>
 
   <Tabs.Content value="table">
+    {#if !modelId}
+      <div class="mb-4">
+        <ActivityStats {stats} failed={statsFailed} />
+      </div>
+    {/if}
+
     <ActivityTable
       metrics={rows}
       inflightRequests={$inflightRequestEntries.filter((request) => !modelScope.length || modelScope.includes(request.model))}

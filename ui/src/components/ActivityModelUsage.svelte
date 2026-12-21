@@ -43,7 +43,7 @@
 <Card.Root class="min-w-0 gap-4 p-4 sm:p-5">
   <div>
     <h2 class="pb-0 text-base font-semibold">Model usage</h2>
-    <p class="text-muted-foreground mt-0.5 text-sm">Share of input and output tokens</p>
+    <p class="text-muted-foreground mt-0.5 text-sm">Share of input and generated tokens</p>
   </div>
   <div class="flex min-w-0 flex-wrap items-center justify-center gap-x-5 gap-y-4">
     <div

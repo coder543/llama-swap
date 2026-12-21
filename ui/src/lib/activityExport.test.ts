@@ -28,6 +28,8 @@ function entry(overrides: Partial<ActivityLogEntry> = {}): ActivityLogEntry {
       draft_acc_tokens: 0,
       draft_rounds: -1,
       input_tokens: 0,
+      generated_tokens: 0,
+      reasoning_tokens: 0,
       output_tokens: 0,
       prompt_ms: -1,
       decode_ms: -1,
@@ -61,15 +63,40 @@ describe("summarizeActivity", () => {
   it("does not subtract unreported counters from other requests", () => {
     const known = entry();
     Object.assign(known.tokens, {
-      cache_tokens: 3, input_tokens: 8, output_tokens: 5, draft_tokens: 4, draft_acc_tokens: 2,
+      cache_tokens: 3, input_tokens: 8, generated_tokens: 7, reasoning_tokens: 2, output_tokens: 5, draft_tokens: 4, draft_acc_tokens: 2,
     });
     const unknown = entry();
     Object.assign(unknown.tokens, {
-      cache_tokens: -1, input_tokens: -1, output_tokens: -1, draft_tokens: -1, draft_acc_tokens: -1,
+      cache_tokens: -1, input_tokens: -1, generated_tokens: -1, reasoning_tokens: -1, output_tokens: -1, draft_tokens: -1, draft_acc_tokens: -1,
     });
+    expect(activityCellText(unknown, "reasoning")).toBe("unknown");
     expect(summarizeActivity([known, unknown])).toMatchObject({
-      cacheTokens: 3, inputTokens: 8, outputTokens: 5, draftTokens: 4, draftAccTokens: 2,
+      cacheTokens: 3, inputTokens: 8, generatedTokens: 7, reasoningTokens: 2, outputTokens: 5, draftTokens: 4, draftAccTokens: 2,
     });
+  });
+
+  it("keeps generated, reasoning, and visible output distinct in exports", () => {
+    const row = entry();
+    row.tokens.generated_tokens = 100;
+    row.tokens.reasoning_tokens = 80;
+    row.tokens.output_tokens = 20;
+    row.tokens.tokens_per_second = 50;
+    const other = entry();
+    other.tokens.generated_tokens = 100;
+    other.tokens.reasoning_tokens = 0;
+    other.tokens.output_tokens = 100;
+    other.tokens.tokens_per_second = 25;
+    const summary = summarizeActivity([row, other]);
+    expect(summary.generatedTokens).toBe(200);
+    expect(summary.reasoningTokens).toBe(80);
+    expect(summary.outputTokens).toBe(120);
+    expect(summary.tokensPerSecond).toBeCloseTo(200 / 6);
+    expect(activityCellText(row, "generated")).toBe("100");
+    expect(activityCellText(row, "reasoning")).toBe("80");
+    expect(activityCellText(row, "output")).toBe("20");
+    const text = summaryMarkdown(summary);
+    expect(text).toContain("| Reasoning | 80 |");
+    expect(text).toContain("| Output | 120 |");
   });
 
   it("returns zeroed totals and unknown speeds for no rows", () => {
@@ -77,6 +104,9 @@ describe("summarizeActivity", () => {
       durationMs: 0,
       cacheTokens: 0,
       inputTokens: 0,
+      hasProcessedPrompt: false,
+      generatedTokens: 0,
+      reasoningTokens: 0,
       outputTokens: 0,
       draftTokens: 0,
       draftAccTokens: 0,
@@ -117,6 +147,8 @@ describe("summarizeActivity", () => {
           draft_acc_tokens: 6,
           draft_rounds: 4,
           input_tokens: 200,
+          generated_tokens: 50,
+          reasoning_tokens: 0,
           output_tokens: 50,
           prompt_ms: 2500,
           decode_ms: 1200,
@@ -134,6 +166,8 @@ describe("summarizeActivity", () => {
           draft_acc_tokens: 12,
           draft_rounds: -1,
           input_tokens: 300,
+          generated_tokens: 150,
+          reasoning_tokens: 0,
           output_tokens: 150,
           prompt_ms: -1,
           decode_ms: -1,
@@ -172,6 +206,8 @@ describe("summarizeActivity", () => {
           draft_acc_tokens: 0,
           draft_rounds: -1,
           input_tokens: 200,
+          generated_tokens: 0,
+          reasoning_tokens: 0,
           output_tokens: 0,
           prompt_ms: -1,
           decode_ms: -1,
@@ -188,6 +224,8 @@ describe("summarizeActivity", () => {
           draft_acc_tokens: 0,
           draft_rounds: -1,
           input_tokens: 300,
+          generated_tokens: 0,
+          reasoning_tokens: 0,
           output_tokens: 0,
           prompt_ms: -1,
           decode_ms: -1,
@@ -216,6 +254,8 @@ describe("summarizeActivity", () => {
           draft_acc_tokens: 0,
           draft_rounds: -1,
           input_tokens: 1000,
+          generated_tokens: 0,
+          reasoning_tokens: 0,
           output_tokens: 0,
           prompt_ms: -1,
           decode_ms: -1,
@@ -232,6 +272,8 @@ describe("summarizeActivity", () => {
           draft_acc_tokens: 0,
           draft_rounds: -1,
           input_tokens: 300,
+          generated_tokens: 0,
+          reasoning_tokens: 0,
           output_tokens: 0,
           prompt_ms: -1,
           decode_ms: -1,
@@ -246,6 +288,20 @@ describe("summarizeActivity", () => {
     expect(summary.promptPerSecond).toBeCloseTo(200, 6);
   });
 
+  it("labels processed-only prompts without changing the recorded total", () => {
+    const legacy = entry();
+    Object.assign(legacy.tokens, { input_tokens: 22, cache_tokens: 4096 });
+    const inclusive = entry();
+    Object.assign(inclusive.tokens, { input_tokens: 30, cache_tokens: 12 });
+    expect(activityCellText(legacy, "prompt")).toBe("22 processed");
+    expect(activityCellText(inclusive, "prompt")).toBe("30");
+    const markdown = summaryMarkdown(summarizeActivity([legacy, inclusive]));
+    expect(markdown).toContain("Prompt (recorded) | 52");
+    expect(markdown).toContain("processed exclude the cache");
+    legacy.tokens.input_tokens = -1;
+    expect(activityCellText(legacy, "prompt")).toBe("unknown");
+  });
+
   it("keeps older rows whose cached count exceeds input_tokens", () => {
     // Before input_tokens included the cache, llama-server rows stored the
     // processed count there; such a row is weighted by input_tokens.
@@ -257,6 +313,8 @@ describe("summarizeActivity", () => {
           draft_acc_tokens: 0,
           draft_rounds: -1,
           input_tokens: 200,
+          generated_tokens: 0,
+          reasoning_tokens: 0,
           output_tokens: 0,
           prompt_ms: -1,
           decode_ms: -1,
@@ -280,6 +338,8 @@ describe("summarizeActivity", () => {
           draft_acc_tokens: 0,
           draft_rounds: -1,
           input_tokens: 500,
+          generated_tokens: 0,
+          reasoning_tokens: 0,
           output_tokens: 0,
           prompt_ms: -1,
           decode_ms: -1,
@@ -303,6 +363,8 @@ describe("summarizeActivity", () => {
           draft_acc_tokens: 0,
           draft_rounds: -1,
           input_tokens: 100,
+          generated_tokens: 40,
+          reasoning_tokens: 0,
           output_tokens: 40,
           prompt_ms: -1,
           decode_ms: -1,
@@ -319,6 +381,8 @@ describe("summarizeActivity", () => {
           draft_acc_tokens: 0,
           draft_rounds: -1,
           input_tokens: 0,
+          generated_tokens: 0,
+          reasoning_tokens: 0,
           output_tokens: 0,
           prompt_ms: -1,
           decode_ms: -1,
@@ -351,6 +415,8 @@ describe("activityCellText", () => {
       draft_acc_tokens: 5,
       draft_rounds: 4,
       input_tokens: 2048,
+      generated_tokens: 512,
+      reasoning_tokens: 0,
       output_tokens: 512,
       prompt_ms: 7000,
       decode_ms: 9807,
@@ -453,6 +519,8 @@ describe("summaryMarkdown", () => {
           draft_acc_tokens: 148,
           draft_rounds: 120,
           input_tokens: 18158,
+          generated_tokens: 1904,
+          reasoning_tokens: 0,
           output_tokens: 1904,
           prompt_ms: 7169.8,
           decode_ms: 9806.7,
@@ -473,6 +541,8 @@ describe("summaryMarkdown", () => {
         `| Cached | ${(12480).toLocaleString()} |`,
         `| Prompt | ${(18158).toLocaleString()} (412.30 t/s) |`,
         `| Generated | ${(1904).toLocaleString()} (48.15 t/s) |`,
+        "| Reasoning | 0 |",
+        `| Output | ${(1904).toLocaleString()} |`,
         "| Drafted | 61.7% 148/240 |",
         "| Accepted/Round | 1.23 |",
         "| Drafted/Round | 2.00 |",
@@ -494,6 +564,8 @@ describe("summaryMarkdown", () => {
           draft_acc_tokens: -1,
           draft_rounds: -1,
           input_tokens: 10,
+          generated_tokens: 5,
+          reasoning_tokens: 0,
           output_tokens: 5,
           prompt_ms: 0,
           decode_ms: 0,
@@ -523,6 +595,8 @@ describe("summaryMarkdown", () => {
           draft_acc_tokens: 6,
           draft_rounds: 4,
           input_tokens: 200,
+          generated_tokens: 50,
+          reasoning_tokens: 0,
           output_tokens: 50,
           prompt_ms: 2500,
           decode_ms: 1200,
@@ -540,6 +614,8 @@ describe("summaryMarkdown", () => {
           draft_acc_tokens: 12,
           draft_rounds: -1,
           input_tokens: 300,
+          generated_tokens: 150,
+          reasoning_tokens: 0,
           output_tokens: 150,
           prompt_ms: -1,
           decode_ms: -1,
@@ -568,6 +644,8 @@ describe("summaryMarkdown", () => {
         "| Cached | 0 |",
         "| Prompt | 0 (unknown) |",
         "| Generated | 0 (unknown) |",
+        "| Reasoning | 0 |",
+        "| Output | 0 |",
         "| Drafted | - |",
         "| Accepted/Round | - |",
         "| Drafted/Round | - |",

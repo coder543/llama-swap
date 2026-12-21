@@ -6,11 +6,11 @@ export const showUnlistedModels = persistentStore<boolean>(
 );
 
 // Models list view: group local models into capability-derived class
-// sections (true, the default) or show one unified list (false). Persisted so
+// sections (true) or show one alphabetical list (the default). Persisted so
 // the dashboard opens the way it was last left.
 export const groupByClass = persistentStore<boolean>(
   "models-dash-group-by-class",
-  true,
+  false,
 );
 
 // Sections the user collapsed on the Models list, keyed by stable section id

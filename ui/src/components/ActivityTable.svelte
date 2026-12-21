@@ -47,9 +47,9 @@
   import MiddleEllipsis from "./activity-table/MiddleEllipsis.svelte";
   import SourceCell from "./activity-table/SourceCell.svelte";
   import ExportDialog from "./activity-table/ExportDialog.svelte";
-  import { buildActivityMarkdown, formatDrafted, formatPerRound } from "../lib/activityExport";
+  import { buildActivityMarkdown, formatActivityPrompt, formatDrafted, formatPerRound, promptCountHint } from "../lib/activityExport";
   import { elementToPngBlob } from "../lib/tableImage";
-  import { formatDuration, formatSpeed, formatRelativeTime } from "../lib/format";
+  import { formatDuration, formatSpeed, formatRelativeTime, formatTokenCount } from "../lib/format";
   import { formatBytes, liveElapsedMs, requestHeader, sessionID } from "../lib/inflight";
   import { mergeColumnVisibility } from "../lib/columnPrefs";
 
@@ -128,6 +128,8 @@
       { id: "cached", label: "Cached", defaultVisible: true },
       { id: "prompt", label: "Prompt", defaultVisible: true },
       { id: "generated", label: "Generated", defaultVisible: true },
+      { id: "reasoning", label: "Reasoning", defaultVisible: false },
+      { id: "output", label: "Output", defaultVisible: false },
       { id: "drafted", label: "Drafted", defaultVisible: false },
       { id: "draft_acc_per_round", label: "Accepted/Round", defaultVisible: false },
       { id: "draft_per_round", label: "Drafted/Round", defaultVisible: false },
@@ -283,9 +285,20 @@
   let tableEl = $state<HTMLTableElement | null>(null);
   let loadingCaptureId = $state<number | null>(null);
   let cancelingInflightIds = $state<string[]>([]);
+  let relativeTimeNowMs = $state(Date.now());
   let inflightNowMs = $state(performance.now());
 
-  // Only run the clock while the in-flight card is open.
+  $effect(() => {
+    if (metrics.length === 0) return;
+
+    relativeTimeNowMs = Date.now();
+    const timer = setInterval(() => {
+      relativeTimeNowMs = Date.now();
+    }, 1000);
+
+    return () => clearInterval(timer);
+  });
+
   $effect(() => {
     if (!inflightOpen || inflightRequests.length === 0) return;
 
@@ -417,7 +430,7 @@
         id: "time",
         accessorKey: "timestamp",
         header: "Time",
-        cell: ({ row }) => formatRelativeTime(row.original.timestamp),
+        cell: ({ row }) => formatRelativeTime(row.original.timestamp, relativeTimeNowMs),
       },
     ];
 
@@ -477,14 +490,26 @@
       {
         id: "prompt",
         accessorFn: (row) => row.tokens.input_tokens,
-        header: () => renderComponent(HeaderLabel, { label: "Prompt", tooltip: "whole prompt, cached tokens included" }),
-        cell: ({ row }) => row.original.tokens.input_tokens.toLocaleString(),
+        header: () => renderComponent(HeaderLabel, { label: "Prompt", tooltip: promptCountHint }),
+        cell: ({ row }) => formatActivityPrompt(row.original),
       },
       {
         id: "generated",
-        accessorFn: (row) => row.tokens.output_tokens,
+        accessorFn: (row) => row.tokens.generated_tokens,
         header: "Generated",
-        cell: ({ row }) => row.original.tokens.output_tokens.toLocaleString(),
+        cell: ({ row }) => formatTokenCount(row.original.tokens.generated_tokens),
+      },
+      {
+        id: "reasoning",
+        accessorFn: (row) => row.tokens.reasoning_tokens,
+        header: () => renderComponent(HeaderLabel, { label: "Reasoning", tooltip: "reasoning / thinking tokens" }),
+        cell: ({ row }) => formatTokenCount(row.original.tokens.reasoning_tokens),
+      },
+      {
+        id: "output",
+        accessorFn: (row) => row.tokens.output_tokens,
+        header: () => renderComponent(HeaderLabel, { label: "Output", tooltip: "non-reasoning output tokens" }),
+        cell: ({ row }) => formatTokenCount(row.original.tokens.output_tokens),
       },
       {
         id: "drafted",

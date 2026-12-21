@@ -2,7 +2,7 @@
 // Svelte so the arithmetic and rendering rules can be unit tested directly.
 
 import type { ActivityLogEntry } from "./types";
-import { formatAbsoluteTime, formatDuration, formatSpeed } from "./format";
+import { formatAbsoluteTime, formatDuration, formatSpeed, formatTokenCount } from "./format";
 
 /** Format a draft acceptance rate as "p% (accepted/drafted)". */
 export function formatDrafted(drafted: number, accepted: number): string {
@@ -20,11 +20,28 @@ export function formatPerRound(tokens: number, rounds: number): string {
   return rounds > 0 && tokens >= 0 ? (tokens / rounds).toFixed(2) : "-";
 }
 
+// Older llama-server rows can report only newly processed tokens. A
+// larger cache count identifies these rows, as in SQLite's overview query.
+function hasProcessedPrompt(row: ActivityLogEntry): boolean {
+  return row.tokens.input_tokens >= 0 && row.tokens.cache_tokens > row.tokens.input_tokens;
+}
+
+export const promptCountHint =
+  "Recorded prompt counts usually include cached tokens. Older rows marked processed exclude the cache. Graphs add it back.";
+
+export function formatActivityPrompt(row: ActivityLogEntry): string {
+  const prompt = formatTokenCount(row.tokens.input_tokens);
+  return hasProcessedPrompt(row) ? `${prompt} processed` : prompt;
+}
+
 /** Totals and average speeds across a set of activity rows. */
 export interface ActivitySummary {
   durationMs: number;
   cacheTokens: number;
   inputTokens: number;
+  hasProcessedPrompt: boolean;
+  generatedTokens: number;
+  reasoningTokens: number;
   outputTokens: number;
   draftTokens: number;
   draftAccTokens: number;
@@ -66,6 +83,9 @@ export function summarizeActivity(rows: ActivityLogEntry[]): ActivitySummary {
     durationMs: 0,
     cacheTokens: 0,
     inputTokens: 0,
+    hasProcessedPrompt: false,
+    generatedTokens: 0,
+    reasoningTokens: 0,
     outputTokens: 0,
     draftTokens: 0,
     draftAccTokens: 0,
@@ -108,6 +128,8 @@ export function summarizeActivity(rows: ActivityLogEntry[]): ActivitySummary {
     // Unreported counters are -1; they must not reduce totals from other rows.
     summary.cacheTokens += Math.max(0, row.tokens.cache_tokens);
     summary.inputTokens += Math.max(0, row.tokens.input_tokens);
+    summary.generatedTokens += Math.max(0, row.tokens.generated_tokens);
+    summary.reasoningTokens += Math.max(0, row.tokens.reasoning_tokens);
     summary.outputTokens += Math.max(0, row.tokens.output_tokens);
     summary.draftTokens += Math.max(0, row.tokens.draft_tokens);
     summary.draftAccTokens += Math.max(0, row.tokens.draft_acc_tokens);
@@ -132,14 +154,17 @@ export function summarizeActivity(rows: ActivityLogEntry[]): ActivitySummary {
     // input_tokens included the cache can have more cached than input
     // tokens; those fall back to input_tokens rather than being dropped.
     let processed = row.tokens.input_tokens - Math.max(row.tokens.cache_tokens, 0);
-    if (row.tokens.cache_tokens > row.tokens.input_tokens) processed = row.tokens.input_tokens;
+    if (hasProcessedPrompt(row)) {
+      summary.hasProcessedPrompt = true;
+      processed = row.tokens.input_tokens;
+    }
     if (processed > 0 && row.tokens.prompt_per_second > 0) {
       promptTokens += processed;
       promptSeconds += processed / row.tokens.prompt_per_second;
     }
-    if (row.tokens.output_tokens > 0 && row.tokens.tokens_per_second > 0) {
-      genTokens += row.tokens.output_tokens;
-      genSeconds += row.tokens.output_tokens / row.tokens.tokens_per_second;
+    if (row.tokens.generated_tokens > 0 && row.tokens.tokens_per_second > 0) {
+      genTokens += row.tokens.generated_tokens;
+      genSeconds += row.tokens.generated_tokens / row.tokens.tokens_per_second;
     }
   }
 
@@ -175,9 +200,13 @@ export function activityCellText(row: ActivityLogEntry, columnId: string): strin
     case "cached":
       return row.tokens.cache_tokens > 0 ? row.tokens.cache_tokens.toLocaleString() : "-";
     case "prompt":
-      return row.tokens.input_tokens.toLocaleString();
+      return formatActivityPrompt(row);
     case "generated":
-      return row.tokens.output_tokens.toLocaleString();
+      return formatTokenCount(row.tokens.generated_tokens);
+    case "reasoning":
+      return formatTokenCount(row.tokens.reasoning_tokens);
+    case "output":
+      return formatTokenCount(row.tokens.output_tokens);
     case "drafted":
       return formatDrafted(row.tokens.draft_tokens, row.tokens.draft_acc_tokens);
     case "draft_acc_per_round":
@@ -246,13 +275,15 @@ export function summaryMarkdown(summary: ActivitySummary): string {
     ["Duration", formatDuration(summary.durationMs)],
     ["Cached", summary.cacheTokens.toLocaleString()],
     [
-      "Prompt",
+      summary.hasProcessedPrompt ? "Prompt (recorded)" : "Prompt",
       `${summary.inputTokens.toLocaleString()} (${formatSpeed(summary.promptPerSecond)})`,
     ],
     [
       "Generated",
-      `${summary.outputTokens.toLocaleString()} (${formatSpeed(summary.tokensPerSecond)})`,
+      `${summary.generatedTokens.toLocaleString()} (${formatSpeed(summary.tokensPerSecond)})`,
     ],
+    ["Reasoning", summary.reasoningTokens.toLocaleString()],
+    ["Output", summary.outputTokens.toLocaleString()],
     ["Drafted", drafted],
     ["Accepted/Round", accPerRound],
     ["Drafted/Round", draftedPerRound],
@@ -266,6 +297,7 @@ export function summaryMarkdown(summary: ActivitySummary): string {
     "| Summary | |",
     "| --- | --- |",
     ...rows.map(([label, value]) => `| ${label} | ${escapeCell(value)} |`),
+    ...(summary.hasProcessedPrompt ? ["", promptCountHint] : []),
   ].join("\n");
 }
 

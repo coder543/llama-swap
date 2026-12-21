@@ -10,10 +10,32 @@
   interface Props {
     recordedModels: RecordedActivityModel[];
     selected: string[];
+    onOpen: () => Promise<void>;
     onChange: (models: string[]) => void;
   }
 
-  let { recordedModels, selected, onChange }: Props = $props();
+  let { recordedModels, selected, onOpen, onChange }: Props = $props();
+  let loading = $state(false);
+  let loadFailed = $state(false);
+
+  async function handleOpenChange(open: boolean) {
+    if (!open) {
+      query = "";
+      return;
+    }
+    if (loading) return;
+    loading = true;
+    loadFailed = false;
+    try {
+      await onOpen();
+    } catch (error) {
+      loadFailed = true;
+      console.error("Failed to refresh historical models:", error);
+    } finally {
+      loading = false;
+    }
+  }
+
   let query = $state("");
   const options = $derived.by(() => {
     const byID = new Map<string, ModelOption>();
@@ -40,7 +62,7 @@
   }
 </script>
 
-<Popover.Root onOpenChange={(open) => { if (!open) query = ""; }}>
+<Popover.Root onOpenChange={handleOpenChange}>
   <Popover.Trigger>
     {#snippet child({ props })}
       <Button {...props} variant="outline" size="sm" aria-label="Filter activity by model">
@@ -96,7 +118,11 @@
             </fieldset>
           {/if}
         {/each}
-        {#if !matches.length}
+        {#if loading}
+          <p class="text-muted-foreground px-1.5 py-2 text-sm" role="status">Loading historical models…</p>
+        {:else if loadFailed}
+          <p class="text-destructive px-1.5 py-2 text-sm" role="status">Historical models unavailable. Reopen to retry.</p>
+        {:else if !matches.length}
           <p class="text-muted-foreground px-1.5 py-2 text-sm" role="status">
             {query.trim() ? "No models match your search." : "No models found."}
           </p>

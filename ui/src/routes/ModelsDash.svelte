@@ -3,6 +3,8 @@
   import { link } from "svelte-spa-router";
   import {
     activeProfile,
+    capacityTotal,
+    dynamicCapacity,
     fetchPlaygroundModels,
     inferencePaused,
     pausedModels,
@@ -16,7 +18,7 @@
     setActiveProfile,
     pendingProfileSwitch,
   } from "../stores/api";
-  import { loadingMessage, loadingPercent, statusDotColor } from "../stores/modelLoad";
+  import { isEstimatedLoading, loadingMessage, loadingNow, loadingPercent, statusDotColor } from "../stores/modelLoad";
   import {
     showUnlistedModels as showUnlisted,
     showCapabilityTags,
@@ -36,7 +38,9 @@
   import * as DropdownMenu from "$lib/components/ui/dropdown-menu/index.js";
   import { Tabs, TabsList, TabsTrigger, TabsContent } from "$lib/components/ui/tabs/index.js";
   import { PowerOff, Loader2, ExternalLink, Boxes, Lock, LockOpen, ChevronDown, ChevronRight, SlidersHorizontal, RefreshCw } from "@lucide/svelte";
-  import { modelServerPath, groupModelsByPeer, peerLocalModelID } from "../lib/modelUtils";
+  import CapacityUsage from "../components/CapacityUsage.svelte";
+  import { reservationColor } from "../lib/capacity";
+  import { activeLocalModels, modelServerPath, groupModelsByPeer, peerLocalModelID, visibleWhenUnlistedHidden } from "../lib/modelUtils";
 
   let unloadingAll = $state(false);
   let togglingPause = $state(false);
@@ -97,19 +101,16 @@
     return () => clearInterval(timer);
   });
 
+  let activeModels = $derived(activeLocalModels($models));
+  let unlistedCount = $derived($models.filter((model) => model.unlisted).length);
   let visibleModels = $derived(
-    $showUnlisted ? $models : $models.filter((m) => !m.unlisted)
+    $showUnlisted ? $models : $models.filter(visibleWhenUnlistedHidden)
   );
   let localModels = $derived(visibleModels.filter((model) => !model.peerID));
   // Sections in MODEL_CLASS_ORDER with only the non-empty ones rendered, so a
   // fleet without video models never sees an empty Video card.
   let localClassGroups = $derived(
     groupModelsByClass(localModels).filter((group) => group.models.length > 0)
-  );
-  // Unified view: one list, same locale-aware order the sections use, so
-  // switching modes does not reshuffle models that stay visible.
-  let sortedLocalModels = $derived(
-    [...localModels].sort((a, b) => a.id.localeCompare(b.id, undefined, { numeric: true }))
   );
   let peerModels = $derived(visibleModels.filter((model) => model.peerID));
   // One section per configured peer from /api/peers, so a peer without
@@ -162,9 +163,6 @@
     }
   }
 
-  let readyCount = $derived($models.filter((m) => m.state === "ready").length);
-  let anyReady = $derived(readyCount > 0);
-
   async function handleUnloadAll(): Promise<void> {
     unloadingAll = true;
     try {
@@ -204,27 +202,33 @@
   }
 </script>
 
-{#snippet modelRow(model: Model, indented = false)}
-  {@const percent = loadingPercent(model)}
-  {@const message = loadingMessage(model)}
+{#snippet modelRow(model: Model, activeRow = false)}
+  {@const dotColor = activeRow && ($capacityTotal > 0 || $dynamicCapacity) ? reservationColor(model.id) : undefined}
+  {@const percent = loadingPercent(model, $loadingNow)}
+  {@const message = loadingMessage(model, $loadingNow)}
+  {@const estimated = isEstimatedLoading(model)}
+  {@const badges = listCapabilityBadges(model).filter((badge) => $showCapabilityTags || (activeRow && badge.key === "memory"))}
   {@const locked = $pausedModels[model.id] === true}
-  <div class={`relative flex items-center gap-3 py-2.5 pr-3 sm:pr-4 ${indented ? "pl-9 sm:pl-10" : "pl-3 sm:pl-4"} ${locked ? "bg-warning/10" : "hover:bg-muted/50"}`}>
+  <div class={`relative flex flex-wrap items-center gap-x-2 gap-y-1 py-2.5 pr-3 sm:gap-x-3 sm:pr-4 ${model.peerID ? "pl-9 sm:pl-10" : "pl-3 sm:pl-4"} ${locked ? "bg-warning/10" : "hover:bg-muted/50"}`}>
     {#if locked}
       <span class="bg-warning absolute inset-y-1 left-0 w-0.5 rounded-full" aria-hidden="true"></span>
     {/if}
     {#if !model.peerID}
-      <span class={`size-2.5 shrink-0 rounded-full ${statusDotColor(model)}`}></span>
+      <span
+        aria-hidden="true"
+        class={`size-2.5 shrink-0 rounded-full ${dotColor ? "" : statusDotColor(model)}`}
+        style:background-color={dotColor}
+      ></span>
     {/if}
     <a
       href="/models/{encodeURIComponent(model.id)}"
       use:link
-      class="min-w-0 flex-1"
+      class="min-w-24 flex-1" title={model.id}
     >
-      <div class={`truncate text-sm font-medium ${locked ? "text-muted-foreground" : ""}`}>{model.name || (indented ? peerLocalModelID(model) : model.id)}</div>
-      <div class="text-muted-foreground truncate text-xs">
-        {model.id}
-        {#if model.aliases && model.aliases.length > 0}
-          · {model.aliases.join(", ")}
+      <div class="truncate text-sm font-medium">
+        {model.name || peerLocalModelID(model)}
+        {#if model.name && model.name !== model.id}
+          <span class="text-muted-foreground text-xs font-normal">· {model.id}</span>
         {/if}
       </div>
       {#if message}
@@ -236,18 +240,15 @@
         <Lock class="size-3" aria-hidden="true" />Locked
       </Tag>
     {/if}
-    {#if $showCapabilityTags}
-      {@const badges = listCapabilityBadges(model)}
-      {#if badges.length > 0}
-        <div class="hidden min-w-0 flex-wrap items-center gap-1 sm:flex">
-          {#each badges as badge (badge.key)}
-            <Tag class={`px-1.5 text-[0.625rem] ${capabilityBadgeClass[badge.key] ?? ""}`}>{badge.label}</Tag>
-          {/each}
-        </div>
-      {/if}
+    {#if badges.length > 0}
+      <div class="order-last flex w-full min-w-0 flex-wrap items-center gap-1 sm:order-none sm:w-auto">
+        {#each badges as badge (badge.key)}
+          <Tag class={`px-1.5 text-[0.625rem] ${capabilityBadgeClass[badge.key] ?? ""}`}>{badge.label}</Tag>
+        {/each}
+      </div>
     {/if}
     <span class="text-muted-foreground text-xs uppercase tracking-wide">
-      {model.state}{#if percent !== undefined}&nbsp;<span class="tabular-nums">{percent}%</span>{/if}
+      {model.state}{#if percent !== undefined}&nbsp;<span class="tabular-nums" title={estimated ? "Estimated from recent successful starts" : undefined}>{estimated ? "~" : ""}{percent}%</span>{/if}
     </span>
     {#if model.unlisted}
       <Tag class="px-1.5 text-[0.625rem] uppercase">unlisted</Tag>
@@ -364,7 +365,7 @@
             {#if !peerCollapsed}
               <div class="divide-y border-t">
                 {#each group.models as model (model.id)}
-                  {@render modelRow(model, true)}
+                  {@render modelRow(model)}
                 {:else}
                   <div class="text-muted-foreground py-3 pr-3 pl-9 text-sm sm:pr-4 sm:pl-10">
                     No models from this peer
@@ -521,16 +522,18 @@
       >
         <span class="flex-1">Categories</span>
       </DropdownMenu.CheckboxItem>
-      <DropdownMenu.CheckboxItem
-        checked={$showUnlisted}
-        onCheckedChange={(v) => showUnlisted.set(!!v)}
-        closeOnSelect={false}
-      >
-        <span class="flex-1">Show unlisted models</span>
-        <span class="text-muted-foreground text-xs">
-          ({$models.filter((m) => m.unlisted).length})
-        </span>
-      </DropdownMenu.CheckboxItem>
+      {#if unlistedCount > 0}
+        <DropdownMenu.CheckboxItem
+          checked={$showUnlisted}
+          onCheckedChange={(v) => showUnlisted.set(!!v)}
+          closeOnSelect={false}
+        >
+          <span class="flex-1">Show unlisted models</span>
+          <span class="text-muted-foreground text-xs">
+            ({unlistedCount})
+          </span>
+        </DropdownMenu.CheckboxItem>
+      {/if}
     </DropdownMenu.Content>
   </DropdownMenu.Root>
 {/snippet}
@@ -542,12 +545,6 @@
         <div class="flex min-w-0 items-center gap-2">
           <Boxes class="size-5 shrink-0" />
           <Card.Title class="text-lg">Models</Card.Title>
-          <span class="text-muted-foreground truncate text-sm">
-            ({visibleModels.length} of {$models.length})
-          </span>
-          <span class="text-muted-foreground text-xs uppercase tracking-wide">
-            {readyCount} ready
-          </span>
         </div>
         <div class="flex items-center gap-2 sm:ml-auto">
           <Button
@@ -574,7 +571,7 @@
             size="sm"
             class="flex-1 sm:flex-none"
             onclick={handleUnloadAll}
-            disabled={!anyReady || unloadingAll}
+            disabled={activeModels.length === 0 || unloadingAll}
           >
             {#if unloadingAll}
               <Loader2 class="size-3.5 animate-spin" />
@@ -587,6 +584,24 @@
         </div>
       </div>
     </Card.Header>
+    <Card.Content class="p-0">
+      {#if $capacityTotal > 0 || $dynamicCapacity}
+        <div class="border-b px-4 py-3">
+          <CapacityUsage showFooter={false} />
+        </div>
+      {/if}
+      {#if activeModels.length > 0}
+        <div class="flex items-center gap-2 border-b px-4 py-2.5">
+          <h3 class="pb-0 text-sm font-medium tracking-normal">Active models</h3>
+          <span class="text-muted-foreground text-xs">{activeModels.length}</span>
+        </div>
+        <div class="divide-y">
+          {#each activeModels as model (model.id)}
+            {@render modelRow(model, true)}
+          {/each}
+        </div>
+      {/if}
+    </Card.Content>
   </Card.Root>
 
   <Tabs value={currentTab} onValueChange={(v) => v && modelsDashTab.set(v as ModelsDashTab)}>
@@ -616,7 +631,7 @@
           {/each}
         {/if}
       {:else}
-        {@render modelSection("local", "Local models", sortedLocalModels)}
+        {@render modelSection("local", "Local models", localModels)}
       {/if}
     </TabsContent>
 

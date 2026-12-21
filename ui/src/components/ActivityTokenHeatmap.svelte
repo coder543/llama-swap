@@ -7,7 +7,7 @@
   type Bucket = ActivityOverview["buckets"][number];
   let { overview }: { overview: ActivityOverview } = $props();
 
-  const modes = [{ label: "Total" }, { label: "Input" }, { label: "Output" }] as const;
+  const modes = [{ label: "Total" }, { label: "Input" }, { label: "Generated" }] as const;
   let mode = $state(0);
   let activeStart = $state<number | undefined>(undefined);
   let grid = $state<HTMLDivElement | null>(null);
