@@ -68,6 +68,7 @@ func applyTimings(u *Usage, timings gjson.Result) {
 	cached := timings.Get("cache_n")
 	if prompt := timings.Get("prompt_n"); prompt.Exists() && (cached.Exists() || u.Tokens.InputTokens == 0) {
 		u.Tokens.InputTokens = int(prompt.Int() + cached.Int())
+		u.PromptAndCacheTiming = prompt.Type == gjson.Number && cached.Type == gjson.Number
 	}
 	if v := timings.Get("predicted_n"); v.Exists() {
 		u.Tokens.OutputTokens = int(v.Int())

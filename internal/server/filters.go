@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bytes"
 	"fmt"
 	"io"
 	"net/http"
@@ -35,6 +34,13 @@ func CreateFilterMiddleware(cfg config.Config) chain.Middleware {
 				return
 			}
 
+			endpoint := requestEndpointPath(r, cfg)
+			upstream := strings.HasPrefix(r.URL.Path, "/upstream/")
+			if upstream && (endpoint == r.URL.Path || (endpoint == "/" && !strings.HasSuffix(r.URL.Path, "/"))) {
+				// Let handleUpstream report an unknown model or redirect a bare model URL.
+				next.ServeHTTP(w, r)
+				return
+			}
 			data, err := swaputil.FetchContext(r, cfg)
 			if err != nil {
 				swaputil.SendError(w, r, swaputil.ErrNoModelInContext)
@@ -47,8 +53,27 @@ func CreateFilterMiddleware(cfg config.Config) chain.Middleware {
 				return
 			}
 
+			if upstream {
+				// Leave unfiltered passthrough bodies available for streaming.
+				if useModelName == "" && filters.StripParams == "" && len(filters.SetParams) == 0 &&
+					len(filters.SetParamsByID[data.Model]) == 0 && !shouldFilterOpenAITools(endpoint) {
+					next.ServeHTTP(w, r)
+					return
+				}
+				maxBytes := cfg.MaxRequestBodyBytes()
+				if r.ContentLength > maxBytes {
+					bodyErr := bodyTooLarge(maxBytes)
+					swaputil.SendResponse(w, r, bodyErr.status, bodyErr.message)
+					return
+				}
+				r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+			}
 			body, err := io.ReadAll(r.Body)
 			if err != nil {
+				if bodyErr := bodyTooLargeFrom(err); bodyErr != nil {
+					swaputil.SendResponse(w, r, bodyErr.status, bodyErr.message)
+					return
+				}
 				swaputil.SendResponse(w, r, http.StatusBadRequest, "could not read request body")
 				return
 			}
@@ -58,8 +83,14 @@ func CreateFilterMiddleware(cfg config.Config) chain.Middleware {
 				swaputil.SendResponse(w, r, http.StatusInternalServerError, err.Error())
 				return
 			}
+			body, _, err = filterUnsupportedOpenAITools(body, endpoint)
+			if err != nil {
+				swaputil.SendResponse(w, r, http.StatusInternalServerError, err.Error())
+				return
+			}
 
-			r.Body = io.NopCloser(bytes.NewReader(body))
+			r.Body = newMemBody(body)
+			r.TransferEncoding = nil
 			r.Header.Del("Transfer-Encoding")
 			r.Header.Set("Content-Length", strconv.Itoa(len(body)))
 			r.ContentLength = int64(len(body))
@@ -67,6 +98,19 @@ func CreateFilterMiddleware(cfg config.Config) chain.Middleware {
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+// requestEndpointPath returns the path that will be sent to a model. Upstream
+// passthrough routes encode the model name in the public URL, so remove it
+// before applying endpoint-specific filters.
+func requestEndpointPath(r *http.Request, cfg config.Config) string {
+	if strings.HasPrefix(r.URL.Path, "/upstream/") {
+		_, _, remainingPath, found := swaputil.FindModelInPath(cfg, strings.TrimPrefix(r.URL.Path, "/upstream/"))
+		if found {
+			return remainingPath
+		}
+	}
+	return r.URL.Path
 }
 
 // CreateFormFilterMiddleware returns middleware that applies the UseModelName

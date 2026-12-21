@@ -74,7 +74,8 @@ func (s *Server) handleComfyUI(w http.ResponseWriter, r *http.Request) {
 
 	// Only a GET is ignored. A write is a deliberate action even on an ignored
 	// path, so queueing a job still starts the model.
-	if r.Method == http.MethodGet && comfyUIIgnoresPath(remainingPath) {
+	noAutoload := r.Method == http.MethodGet && comfyUIIgnoresPath(remainingPath)
+	if noAutoload {
 		state, ok := s.local.RunningModels()[config.ComfyUIModelID]
 		if !ok || state != process.StateReady {
 			swaputil.SendResponse(w, r, http.StatusConflict,
@@ -84,10 +85,11 @@ func (s *Server) handleComfyUI(w http.ResponseWriter, r *http.Request) {
 	}
 
 	*r = *r.WithContext(swaputil.SetContext(r.Context(), swaputil.ReqContextData{
-		ApiKey:   swaputil.ExtractAPIKey(r),
-		Model:    config.ComfyUIModelID,
-		ModelID:  config.ComfyUIModelID,
-		Metadata: make(map[string]string),
+		ApiKey:     swaputil.ExtractAPIKey(r),
+		Model:      config.ComfyUIModelID,
+		ModelID:    config.ComfyUIModelID,
+		NoAutoload: noAutoload,
+		Metadata:   make(map[string]string),
 	}))
 	s.routePassthrough(w, r, config.ComfyUIModelID)
 }

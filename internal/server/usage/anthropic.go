@@ -8,8 +8,8 @@ import "github.com/tidwall/gjson"
 // back (see apiUsage.toUsage) to make the input the whole prompt. A stream reports them in two
 // places: message.usage in message_start (input and cache counts) and usage
 // in message_delta (the final output count). A non-streaming response has a
-// single top-level usage. Thinking tokens are part of output_tokens and are
-// not reported separately, so reasoning stays unknown.
+// single top-level usage. Native Anthropic responses include thinking in
+// output_tokens without a separate count. Compatible servers may add one.
 func readAnthropicUsage(ev gjson.Result, u *apiUsage) {
 	for _, path := range []string{"message.usage", "usage"} {
 		b := ev.Get(path)
@@ -20,6 +20,7 @@ func readAnthropicUsage(ev gjson.Result, u *apiUsage) {
 		found = setCount(&u.output, b.Get("output_tokens")) || found
 		found = setReported(&u.cached, b.Get("cache_read_input_tokens")) || found
 		found = setCount(&u.cacheWrite, b.Get("cache_creation_input_tokens")) || found
+		readReasoningTokens(b, u)
 		u.inputExcludesCache = true
 		if found {
 			u.found = true

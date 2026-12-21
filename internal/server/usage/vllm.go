@@ -93,5 +93,9 @@ func applyVLLMMetrics(u *Usage, metrics gjson.Result) {
 	}
 	if itl := metrics.Get("mean_itl_ms").Float(); itl > 0 {
 		u.Tokens.TokensPerSecond = 1000 / itl
+	} else if ms := metrics.Get("generation_time_ms").Float(); ms > 0 && u.Tokens.OutputTokens > 1 {
+		u.Tokens.TokensPerSecond = float64(u.Tokens.OutputTokens-1) * 1000 / ms
+	} else if rate := metrics.Get("tokens_per_second").Float(); rate > 0 && u.Tokens.TokensPerSecond < 0 {
+		u.Tokens.TokensPerSecond = rate
 	}
 }

@@ -34,9 +34,11 @@ type stubRouter struct {
 	models        map[string]bool
 	response      string
 	serveHTTP     func(http.ResponseWriter, *http.Request)
+	admitHTTP     func(*http.Request)
 	shutdownCalls atomic.Int32
 	running       map[string]process.ProcessState
 	readySince    map[string]time.Time
+	startingSince map[string]time.Time
 	loading       map[string]*process.LoadingProgress
 	unloadCalls   atomic.Int32
 	unloadModels  []string
@@ -62,6 +64,10 @@ func (s *stubRouter) RefreshCatalog(context.Context, string) (bool, error) {
 }
 func (s *stubRouter) Shutdown(_ time.Duration) error { s.shutdownCalls.Add(1); return nil }
 func (s *stubRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if s.admitHTTP != nil {
+		s.admitHTTP(r)
+	}
+	swaputil.ReleaseRequestTurn(r.Context())
 	if s.serveHTTP != nil {
 		s.serveHTTP(w, r)
 		return
@@ -74,7 +80,7 @@ func (s *stubRouter) RunningModels() map[string]process.ProcessState { return s.
 func (s *stubRouter) RunningStatus() map[string]process.Status {
 	out := make(map[string]process.Status, len(s.running))
 	for id, st := range s.running {
-		out[id] = process.Status{State: st, ReadySince: s.readySince[id], Loading: s.loading[id]}
+		out[id] = process.Status{State: st, ReadySince: s.readySince[id], StartingSince: s.startingSince[id], Loading: s.loading[id]}
 	}
 	return out
 }
@@ -180,15 +186,15 @@ func newTestMetricsMonitor(t *testing.T, logger *logmon.Monitor, maxMetrics int,
 	if err != nil {
 		t.Fatalf("sqlite.New: %v", err)
 	}
+	mm := newMetricsMonitor(logger, maxMetrics, captureBufferMB, st)
 	t.Cleanup(func() {
+		if err := mm.Close(); err != nil {
+			t.Errorf("metricsMonitor.Close: %v", err)
+		}
 		if err := st.Close(); err != nil {
 			t.Errorf("store.Close: %v", err)
 		}
 	})
-	mm := newMetricsMonitor(logger, maxMetrics, captureBufferMB, st)
-	// Cleanups run last-in first-out, so the pruner stops before the store
-	// closes.
-	t.Cleanup(func() { mm.Close() })
 	return mm
 }
 
@@ -337,12 +343,16 @@ func TestServer_GlobalConcurrencyLimit(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects requests beyond the configured limit with 429", func(t *testing.T) {
+	t.Run("queues requests beyond the configured limit", func(t *testing.T) {
 		release := make(chan struct{})
 		started := make(chan struct{})
 		blocking := newStubRouter([]string{"local-model"}, "")
 		blocking.serveHTTP = func(w http.ResponseWriter, r *http.Request) {
-			close(started)
+			select {
+			case <-started:
+			default:
+				close(started)
+			}
 			<-release
 			w.WriteHeader(http.StatusOK)
 		}
@@ -363,13 +373,14 @@ func TestServer_GlobalConcurrencyLimit(t *testing.T) {
 		<-started
 
 		w := httptest.NewRecorder()
-		s.ServeHTTP(w, chatRequest("local-model"))
-		if w.Code != http.StatusTooManyRequests {
-			t.Fatalf("status=%d body=%q want 429", w.Code, w.Body.String())
-		}
-
+		secondDone := make(chan struct{})
+		go func() { s.ServeHTTP(w, chatRequest("local-model")); close(secondDone) }()
 		close(release)
 		<-done
+		<-secondDone
+		if w.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%q want 200", w.Code, w.Body.String())
+		}
 	})
 }
 

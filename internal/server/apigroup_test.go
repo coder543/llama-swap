@@ -16,6 +16,7 @@ import (
 	"github.com/mostlygeek/llama-swap/internal/hw"
 	"github.com/mostlygeek/llama-swap/internal/store"
 	"github.com/mostlygeek/llama-swap/internal/swaputil"
+	"github.com/stretchr/testify/require"
 )
 
 func TestServer_InflightMiddleware_AddsAndRemovesEntriesAroundRequestHandling(t *testing.T) {
@@ -375,6 +376,29 @@ func TestServer_APIMetricsActivity_Empty(t *testing.T) {
 	}
 }
 
+func TestServer_APIMetricsModels(t *testing.T) {
+	s := newTestServer(newStubRouter(nil, ""), newStubRouter(nil, ""))
+	defer s.store.Close()
+	check := func(want string) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/metrics/models", nil))
+		require.Equal(t, http.StatusOK, w.Code)
+		require.JSONEq(t, want, w.Body.String())
+	}
+	check(`{"recorded_models":[]}`)
+	for _, entry := range []ActivityLogEntry{
+		{Model: "other", PeerID: "peer"},
+		{Model: "peer/other", PeerID: "peer"},
+		{Model: "local"},
+	} {
+		entry.Timestamp = time.Unix(1, 0)
+		_, err := s.store.Activity().Insert(t.Context(), entry)
+		require.NoError(t, err)
+	}
+	check(`{"recorded_models":[{"id":"local"},{"id":"peer/other","peer_id":"peer"}]}`)
+}
+
 func TestServer_ActivityGraphShortWindows(t *testing.T) {
 	s := newTestServer(newStubRouter(nil, ""), newStubRouter(nil, ""))
 	for _, window := range []struct {
@@ -629,6 +653,9 @@ func TestServer_APIEvents_InitialPayload(t *testing.T) {
 	s := newTestServer(newStubRouter(nil, ""), newStubRouter(nil, ""))
 	s.cfg.UI.Activity.SessionID = []string{"X-Trace-ID"}
 	s.cfg.HelpAgent.Disable = true
+	s.cfg.Routing.Router = config.RouterConfig{Use: "matrix", Settings: config.RouterSettings{
+		Matrix: &config.MatrixConfig{Capacity: 115},
+	}}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	req := httptest.NewRequest(http.MethodGet, "/api/events", nil).WithContext(ctx)
@@ -649,7 +676,7 @@ func TestServer_APIEvents_InitialPayload(t *testing.T) {
 	}
 
 	body := w.Body.String()
-	for _, want := range []string{`"type":"modelStatus"`, `"type":"inflight"`, `"type":"uiConfig"`, `"type":"profileChanged"`, `"type":"pauseChanged"`, `X-Trace-ID`, `\"helpagent\":{\"disable\":true}`} {
+	for _, want := range []string{`"type":"modelStatus"`, `"type":"inflight"`, `"type":"uiConfig"`, `"type":"profileChanged"`, `"type":"pauseChanged"`, `"type":"capacity"`, `\"total\":115`, `X-Trace-ID`, `\"helpagent\":{\"disable\":true}`} {
 		if !strings.Contains(body, want) {
 			t.Errorf("initial SSE payload missing %s; body=%q", want, body)
 		}

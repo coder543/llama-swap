@@ -23,6 +23,8 @@ type Usage struct {
 	Found      bool
 	Tokens     store.TokenMetrics
 	DurationMs int
+	// Both prompt_n and cache_n contributed to InputTokens.
+	PromptAndCacheTiming bool
 }
 
 // usageExtractor knows how one kind of upstream reports usage. Each
@@ -92,11 +94,25 @@ func Extract(u hint.Upstream, path, contentType string, body []byte, start time.
 		return Usage{}, nil
 	}
 	p := extractorFor(u).newParser(path, start)
+	// Responses events may wrap both usage and backend-specific timings.
+	// Feed inner events first so an outer timing block takes precedence.
+	feed := func(event gjson.Result) {
+		if data := event.Get("data"); data.IsObject() {
+			if response := data.Get("response"); response.IsObject() {
+				p.event(response)
+			}
+			p.event(data)
+		}
+		if response := event.Get("response"); response.IsObject() {
+			p.event(response)
+		}
+		p.event(event)
+	}
 
 	if mediaType == "text/event-stream" {
 		forEachSSEData(body, func(data []byte) {
 			if gjson.ValidBytes(data) {
-				p.event(gjson.ParseBytes(data))
+				feed(gjson.ParseBytes(data))
 			}
 		})
 		usage := p.usage()
@@ -110,7 +126,7 @@ func Extract(u hint.Upstream, path, contentType string, body []byte, start time.
 		return Usage{}, fmt.Errorf("invalid JSON in response body")
 	}
 	parsed := gjson.ParseBytes(body)
-	p.event(parsed)
+	feed(parsed)
 	usage := p.usage()
 	// A non-streaming response with a usage object counts as reported even
 	// when it names no token field the extractor recognizes.
@@ -151,9 +167,10 @@ func forEachSSEData(body []byte, fn func(data []byte)) {
 // format has its own reader (openai.go, anthropic.go); servers
 // add their own fields on top.
 type apiUsage struct {
-	input, output     int
-	cached, reasoning int // -1 when not reported
-	found             bool
+	input, output         int
+	cached, reasoning     int // -1 when not reported
+	found                 bool
+	keepPriorCountsOnZero bool
 	// inputExcludesCache is set by formats (Anthropic) whose input count
 	// leaves out cache reads and writes; cacheWrite is the cache write
 	// count. toUsage adds both back so input is always the whole prompt.
@@ -233,7 +250,10 @@ func setReported(dst *int, v gjson.Result) bool {
 type apiExtractor struct{}
 
 func (apiExtractor) newParser(path string, start time.Time) usageParser {
-	return &apiParser{start: start, read: apiReaderFor(path), api: newAPIUsage()}
+	api := newAPIUsage()
+	// Hosted providers can send a zero-filled trailer after real usage.
+	api.keepPriorCountsOnZero = true
+	return &apiParser{start: start, read: apiReaderFor(path), api: api}
 }
 
 type apiParser struct {

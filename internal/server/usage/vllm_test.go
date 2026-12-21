@@ -90,7 +90,7 @@ func TestUsage_VLLM_MetricsBeatOneCatTimings(t *testing.T) {
 			`"prompt_tokens_details":{"cached_tokens":42},`+
 			`"timings":{"prefill_s":0.193,"decode_s":8.79}},`+
 			`"metrics":{"time_to_first_token_ms":136.5,"mean_itl_ms":5.56}}`)
-	assert.InDelta(t, (42-42)/(136.5/1000), u.Tokens.PromptPerSecond, 1e-9, "metrics prefill time")
+	assert.InDelta(t, 0.0, u.Tokens.PromptPerSecond, 1e-9, "fully cached prompt")
 	assert.InDelta(t, 1000/5.56, u.Tokens.TokensPerSecond, 1e-9, "metrics ITL")
 }
 
@@ -99,4 +99,15 @@ func TestUsage_VLLM_IgnoresTimings(t *testing.T) {
 	assert.Equal(t, 28, u.Tokens.InputTokens, "usage block is still read")
 	assert.Equal(t, -1, u.Tokens.CachedTokens, "cache_n is llama-server's")
 	assert.Equal(t, -1.0, u.Tokens.TokensPerSecond)
+}
+
+func TestUsage_VLLM_DecodeRateFallbacks(t *testing.T) {
+	for _, upstream := range []hint.Upstream{hint.VLLM, hint.Unknown} {
+		u := parseUsageJSON(t, upstream, "/v1/chat/completions",
+			`{"usage":{"completion_tokens":6},"metrics":{"generation_time_ms":500,"tokens_per_second":8}}`)
+		assert.Equal(t, 10.0, u.Tokens.TokensPerSecond)
+		u = parseUsageJSON(t, upstream, "/v1/chat/completions",
+			`{"usage":{"completion_tokens":6},"metrics":{"tokens_per_second":8}}`)
+		assert.Equal(t, 8.0, u.Tokens.TokensPerSecond)
+	}
 }

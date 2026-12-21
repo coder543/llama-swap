@@ -2,10 +2,14 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
 	"io/fs"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 
 	"github.com/mostlygeek/llama-swap/internal/store"
 	"github.com/pressly/goose/v3"
@@ -64,32 +68,32 @@ func TestStore_ActivityTaskRouteRoundTrip(t *testing.T) {
 // before the task column existed, and that columns added by later migrations
 // leave reasoning tokens and every timing counter unknown (-1).
 func TestStore_ActivityTaskBackfill(t *testing.T) {
-	st, err := New("", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
+	path := filepath.Join(t.TempDir(), "activity.sqlite")
+	db, err := sql.Open("sqlite", path)
+	require.NoError(t, err)
+	defer db.Close()
 	ctx := context.Background()
 
 	migrations, err := fs.Sub(migrationFS, "migrations")
 	if err != nil {
 		t.Fatal(err)
 	}
-	provider, err := goose.NewProvider(goose.DialectSQLite3, st.db.write, migrations)
+	provider, err := goose.NewProvider(goose.DialectSQLite3, db, migrations)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := provider.DownTo(ctx, 3); err != nil {
-		t.Fatalf("down to 3: %v", err)
+	if _, err := provider.UpTo(ctx, 3); err != nil {
+		t.Fatalf("up to 3: %v", err)
 	}
 	for _, path := range []string{"/v1/chat/completions", "/v1/embeddings", "/v1/audio/speech", "/upstream/m/props"} {
-		if _, err := st.db.write.ExecContext(ctx, `INSERT INTO activity (ts_created, model_id, req_path) VALUES (1, 'm', ?)`, path); err != nil {
+		if _, err := db.ExecContext(ctx, `INSERT INTO activity (ts_created, model_id, req_path) VALUES (1, 'm', ?)`, path); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := provider.Up(ctx); err != nil {
-		t.Fatalf("up: %v", err)
-	}
+	require.NoError(t, db.Close())
+	st, err := New(path, "")
+	require.NoError(t, err)
+	defer st.Close()
 
 	page, err := st.Activity().List(ctx, store.ActivityQuery{Limit: 10, Page: 1, Sort: "id", Order: "asc"})
 	if err != nil {
@@ -280,7 +284,7 @@ func TestActivity_RecordedModelsMatchesFullScan(t *testing.T) {
 		}
 	}
 
-	got, err := st.activity.activityRecordedModels(ctx)
+	got, err := st.activity.RecordedModels(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -304,5 +308,87 @@ func TestActivity_RecordedModelsMatchesFullScan(t *testing.T) {
 	}
 	if len(want) != 6 {
 		t.Fatalf("full scan found %v, want 6 models", want)
+	}
+}
+
+func TestActivity_TotalsAndHistograms(t *testing.T) {
+	st, err := New("", "")
+	require.NoError(t, err)
+	t.Cleanup(func() { st.Close() })
+	ctx := t.Context()
+	repo := st.Activity()
+
+	// With one model, the uncached filtered queries provide a reference for
+	// both the materialized totals and the cached histograms.
+	check := func(count int) store.ActivityStats {
+		t.Helper()
+		page, err := repo.List(ctx, store.ActivityQuery{Limit: 1})
+		require.NoError(t, err)
+		require.Equal(t, count, page.Total)
+		require.Equal(t, count, page.TotalPages)
+
+		want, err := repo.Stats(ctx, store.ActivityStatsQuery{Model: "m"})
+		require.NoError(t, err)
+		got, err := repo.Stats(ctx, store.ActivityStatsQuery{})
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+		return got
+	}
+
+	check(0)
+	entry, err := repo.Insert(ctx, store.ActivityLogEntry{Model: "m", Tokens: store.TokenMetrics{
+		InputTokens: 11, GeneratedTokens: 20, OutputTokens: 20, CachedTokens: -1,
+		PromptPerSecond: 123, TokensPerSecond: 45,
+	}})
+	require.NoError(t, err)
+	first := check(1)
+	require.Zero(t, first.TotalCacheTokens)
+	// Callers must not be able to mutate either the cached result or its bins.
+	first.PromptHistogram.Bins[0] = 99
+	first.GenerationHistogram.Min = 10
+	cached := check(1)
+	cached.GenerationHistogram.Bins[0] = 99
+	cached.PromptHistogram.Max = 10
+
+	_, found, err := repo.UpdateReasoningTokens(ctx, entry.ID, 8)
+	require.NoError(t, err)
+	require.True(t, found)
+	updated := check(1)
+	require.Equal(t, 8, updated.TotalReasoningTokens)
+	require.Equal(t, 12, updated.TotalOutputTokens)
+
+	_, err = repo.Insert(ctx, store.ActivityLogEntry{Model: "m", Tokens: store.TokenMetrics{CachedTokens: 7}})
+	require.NoError(t, err)
+	require.Equal(t, 7, check(2).TotalCacheTokens)
+	_, err = repo.Insert(ctx, store.ActivityLogEntry{Model: "m", Tokens: store.TokenMetrics{TokensPerSecond: 135}})
+	require.NoError(t, err)
+	require.Equal(t, 90.0, check(3).GenerationHistogram.P50)
+
+	require.NoError(t, repo.Prune(ctx, 2))
+	pruned := check(2)
+	require.Equal(t, 3, pruned.TotalRequests)
+	require.Nil(t, pruned.PromptHistogram)
+	require.Equal(t, 135.0, pruned.GenerationHistogram.P50)
+
+	_, err = st.db.write.ExecContext(ctx, "UPDATE activity SET prompt_per_second = 25, cache_tokens = -1 WHERE id = 2")
+	require.NoError(t, err)
+	changed := check(2)
+	require.Zero(t, changed.TotalCacheTokens)
+	require.Equal(t, 25.0, changed.PromptHistogram.P50)
+}
+
+func TestActivity_ConcurrentStats(t *testing.T) {
+	st, ctx := seedFilterActivity(t)
+	_, err := st.db.write.ExecContext(ctx, "UPDATE activity SET prompt_per_second = 25, tokens_per_second = 10")
+	require.NoError(t, err)
+	for range 8 {
+		t.Run("reader", func(t *testing.T) {
+			t.Parallel()
+			stats, err := st.Activity().Stats(ctx, store.ActivityStatsQuery{})
+			require.NoError(t, err)
+			require.Equal(t, []int{5}, stats.PromptHistogram.Bins)
+			require.Equal(t, []int{5}, stats.GenerationHistogram.Bins)
+			stats.PromptHistogram.Bins[0] = 0
+		})
 	}
 }

@@ -61,7 +61,13 @@ func CreateMetricsMiddleware(mm *metricsMonitor, cfg config.Config) chain.Middle
 			var reqHeaders map[string]string
 			if mm.enableCaptures && !canSkipCaptures(r) {
 				if cf&captureReqBody != 0 && r.Body != nil {
-					if buffered, err := io.ReadAll(r.Body); err == nil {
+					if strings.HasPrefix(r.URL.Path, "/upstream/") {
+						reqBody, err = bufferPassthroughBody(r, cfg.MaxRequestBodyBytes())
+						if err != nil {
+							swaputil.SendResponse(w, r, http.StatusBadRequest, "could not read request body")
+							return
+						}
+					} else if buffered, err := io.ReadAll(r.Body); err == nil {
 						reqBody = buffered
 						r.Body.Close()
 						r.Body = newMemBody(reqBody)
@@ -87,6 +93,16 @@ func CreateMetricsMiddleware(mm *metricsMonitor, cfg config.Config) chain.Middle
 			recorder := newBodyCopier(w)
 			if websocket {
 				recorder.realtime = newRealtimeSession()
+			} else {
+				recorder.tokenizerTarget, _ = resolveReasoningTokenizerTarget(cfg, data.ModelID)
+				if _, local := cfg.Models[data.ModelID]; local && recorder.tokenizerTarget.URL != "" {
+					ctx, lease := swaputil.WithModelResponseLease(r.Context())
+					r = r.WithContext(ctx)
+					recorder.lease = lease
+					// Return any slots on panic or early exit unless they
+					// have been transferred to the tokenizer worker.
+					defer func() { recorder.lease.Release() }()
+				}
 			}
 			// For a websocket this returns when the session ends.
 			next.ServeHTTP(recorder, r)

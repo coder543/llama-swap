@@ -168,8 +168,22 @@ func runMigrations(ctx context.Context, db *sql.DB, migrationsFS fs.FS, dir stri
 	if err != nil {
 		return fmt.Errorf("sqlite store migrations: %w", err)
 	}
+	if dir == "migrations" {
+		version, err := provider.GetDBVersion(ctx)
+		if err != nil {
+			return fmt.Errorf("read activity migration version: %w", err)
+		}
+		if err := reconcileActivityHistory(ctx, db, version); err != nil {
+			return fmt.Errorf("reconcile activity history: %w", err)
+		}
+	}
 	if _, err := provider.Up(ctx); err != nil {
 		return fmt.Errorf("sqlite store migrations up: %w", err)
+	}
+	if dir == "migrations" {
+		if err := runPrivateMigrations(ctx, db); err != nil {
+			return fmt.Errorf("private activity migrations: %w", err)
+		}
 	}
 	return nil
 }

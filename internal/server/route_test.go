@@ -14,6 +14,7 @@ import (
 	"github.com/mostlygeek/llama-swap/internal/auth"
 	"github.com/mostlygeek/llama-swap/internal/auth/grant"
 	"github.com/mostlygeek/llama-swap/internal/config"
+	"github.com/mostlygeek/llama-swap/internal/swaputil"
 )
 
 func TestServer_RouteChecksModelGrant(t *testing.T) {
@@ -69,6 +70,12 @@ func TestServer_RouteChecksPeerFullName(t *testing.T) {
 		"gpu": {Proxy: "http://gpu.example", Models: []string{"qwen"}},
 	}}
 	peer := newStubRouter([]string{"qwen", "gpu/qwen"}, "peer")
+	peer.admitHTTP = func(r *http.Request) {
+		data, _ := swaputil.ReadContext(r.Context())
+		if data.GrantedPeer == nil || data.GrantedPeer.PeerID != "gpu" || data.GrantedPeer.ModelID != "qwen" {
+			t.Errorf("expected grant for gpu/qwen, got %+v", data.GrantedPeer)
+		}
+	}
 	s := newTestServerWithConfig(cfg, newStubRouter(nil, ""), peer)
 
 	cases := []struct {
@@ -86,6 +93,7 @@ func TestServer_RouteChecksPeerFullName(t *testing.T) {
 		id := &auth.Identity{}
 		id.Grants().Set(grant.Model(c.pattern))
 		r = r.WithContext(auth.NewContext(r.Context(), id))
+		r = r.WithContext(swaputil.SetContext(r.Context(), swaputil.ReqContextData{Model: c.model, ModelID: c.model}))
 		w := httptest.NewRecorder()
 		s.route(w, r, c.model)
 		if w.Code != c.want {

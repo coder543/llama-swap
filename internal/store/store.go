@@ -39,6 +39,10 @@ type ActivityRepository interface {
 	// Timestamp is replaced with the current time.
 	Insert(ctx context.Context, entry ActivityLogEntry) (ActivityLogEntry, error)
 
+	// UpdateReasoningTokens atomically updates a row's reasoning/visible split,
+	// clamped to its generated count. False means the row no longer exists.
+	UpdateReasoningTokens(ctx context.Context, id, reasoningTokens int) (ActivityLogEntry, bool, error)
+
 	// List returns one page of entries matching the query, newest first
 	// unless the query says otherwise. Page and Limit are normalized with
 	// ActivityQuery.WithDefaults before use.
@@ -46,6 +50,9 @@ type ActivityRepository interface {
 
 	// Stats aggregates totals and speed histograms over the matching entries.
 	Stats(ctx context.Context, query ActivityStatsQuery) (ActivityStats, error)
+
+	// RecordedModels lists the distinct historical model and peer IDs.
+	RecordedModels(ctx context.Context) ([]RecordedActivityModel, error)
 
 	// Overview groups activity over a bounded time window by bucket and model.
 	Overview(ctx context.Context, filter ActivityFilter, bucket time.Duration) (ActivityOverview, error)

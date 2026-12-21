@@ -52,3 +52,17 @@ func TestUsage_Anthropic_ServedByLocalServers(t *testing.T) {
 		})
 	}
 }
+
+func TestUsage_Anthropic_ExplicitReasoningCounts(t *testing.T) {
+	for _, path := range []string{"/v1/messages", "/v/messages"} {
+		u := parseUsageJSON(t, hint.LlamaServer, path,
+			`{"usage":{"output_tokens":8,"output_tokens_details":{"reasoning_tokens":0}}}`)
+		assert.Zero(t, u.Tokens.ReasoningTokens)
+
+		u = parseUsageStream(t, hint.Unknown, path,
+			`{"message":{"usage":{"input_tokens":10,"completion_tokens_details":{"reasoning_tokens":3}}}}`,
+			`{"usage":{"output_tokens":8}}`)
+		assert.Equal(t, 8, u.Tokens.OutputTokens)
+		assert.Equal(t, 3, u.Tokens.ReasoningTokens)
+	}
+}

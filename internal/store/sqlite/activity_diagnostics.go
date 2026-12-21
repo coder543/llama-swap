@@ -59,7 +59,7 @@ func (r *activityRepository) Diagnostics(ctx context.Context, filter store.Activ
 	where, args := activityWhere(filter)
 	rows, err := r.read.QueryContext(ctx, `
 		SELECT ts_created, (`+activityModelID+`), route, peer_id, task, resp_status_code,
-		       input_tokens, cache_tokens, output_tokens, reasoning_tokens, draft_tokens,
+		       `+activityPromptTokens+`, cache_tokens, generated_tokens, reasoning_tokens, draft_tokens,
 		       draft_acc_tokens, duration_ms, prompt_per_second, tokens_per_second
 		FROM activity`+where, args...)
 	if err != nil {
@@ -133,7 +133,7 @@ func (r *activityRepository) Diagnostics(ctx context.Context, filter store.Activ
 		result.Models = append(result.Models, store.ActivityModelDiagnostics{Model: model, ActivityDiagnosticValues: aggregate.values()})
 	}
 	slices.SortFunc(result.Models, func(a, b store.ActivityModelDiagnostics) int { return strings.Compare(a.Model, b.Model) })
-	result.RecordedModels, err = r.activityRecordedModels(ctx)
+	result.RecordedModels, err = r.RecordedModels(ctx)
 	return result, err
 }
 

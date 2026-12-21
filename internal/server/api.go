@@ -547,12 +547,19 @@ func (s *Server) StartPreload() {
 			if err != nil {
 				continue
 			}
+			turn := s.requestOrder.register()
+			req = req.WithContext(swaputil.WithRequestTurn(req.Context(), turn))
 			req = req.WithContext(swaputil.SetContext(req.Context(), swaputil.ReqContextData{Model: modelID, ModelID: modelID, Metadata: make(map[string]string)}))
+			if !turn.Wait(req.Context()) {
+				turn.Release()
+				return
+			}
 
 			// Not through route: preload is internal and carries no
 			// auth.Identity, so the grant check would refuse it.
 			dw := &discardResponseWriter{status: http.StatusOK}
 			s.local.ServeHTTP(dw, req)
+			turn.Release()
 
 			success := s.local.RunningModels()[modelID] == process.StateReady
 			if !success {
@@ -637,6 +644,11 @@ func (s *Server) handleUpstream(w http.ResponseWriter, r *http.Request) {
 	// Pin the resolved model so the router skips body/query extraction.
 	*r = *r.WithContext(swaputil.SetContext(r.Context(), swaputil.ReqContextData{Model: searchName, ModelID: modelID, Metadata: make(map[string]string)}))
 
+	chatAsset := s.llamaChat != nil && s.local.Handles(modelID) && isLlamaChatAsset(r)
+	if chatAsset {
+		*r = *r.WithContext(process.WithUpstreamHandler(r.Context(), modelID, s.llamaChat.serve))
+	}
+
 	// If the path matches an upstream.ignorePaths entry and the model is
 	// not already loaded, refuse the request without triggering a swap. The
 	// server was not able to process the response because the model was not
@@ -652,6 +664,9 @@ func (s *Server) handleUpstream(w http.ResponseWriter, r *http.Request) {
 					fmt.Sprintf("model %s is not loaded; path matches upstream.ignorePaths", modelID))
 				return
 			}
+			data, _ := swaputil.ReadContext(r.Context())
+			data.NoAutoload = true
+			r = r.WithContext(swaputil.SetContext(r.Context(), data))
 		}
 		// Either the model is already loaded (no swap would be triggered)
 		// or this is a peer model (peer proxying never swaps). Fall through

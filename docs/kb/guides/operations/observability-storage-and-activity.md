@@ -21,6 +21,19 @@ metricsMaxInMemory: 1000
 captureBuffer: 100
 ```
 
+## Reading token counts
+
+Activity opens on the recent requests table. Generated counts all tokens
+produced by the model. Reasoning is the share used for thinking. Output is
+the remaining visible answer. For a 100-token generation with 40 reasoning
+tokens, the table shows 60 output tokens. When a backend omits the reasoning
+count, a tokenizer request may update that row later. A reported zero is final.
+The graphs use all generated tokens for decode speeds.
+
+Before upgrading a persistent store, take a SQLite backup. The first start
+reconciles older fork and upstream schemas and builds cached totals. Keep
+the backup if you may need to return to the previous version.
+
 ## Hipfire request metrics
 
 Hipfire is detected automatically from `owned_by: hipfire` in `/v1/models`.

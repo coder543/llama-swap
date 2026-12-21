@@ -64,6 +64,7 @@ func TestServer_RouteAccess(t *testing.T) {
 		"GET /api/events":                    operator,
 		"GET /api/events/logs":               operator,
 		"GET /api/metrics/activity":          operator,
+		"GET /api/metrics/models":            operator,
 		"GET /api/metrics/stats":             operator,
 		"GET /api/metrics/overview":          operator,
 		"GET /api/metrics/diagnostics":       operator,

@@ -3,14 +3,19 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/mostlygeek/llama-swap/internal/auth"
 	"github.com/mostlygeek/llama-swap/internal/auth/grant"
@@ -18,6 +23,9 @@ import (
 	"github.com/mostlygeek/llama-swap/internal/config"
 	"github.com/mostlygeek/llama-swap/internal/hint"
 	"github.com/mostlygeek/llama-swap/internal/logmon"
+	"github.com/mostlygeek/llama-swap/internal/process"
+	"github.com/mostlygeek/llama-swap/internal/router"
+	"github.com/mostlygeek/llama-swap/internal/server/usage"
 	"github.com/mostlygeek/llama-swap/internal/swaputil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -153,7 +161,7 @@ func TestServer_MetricsMiddleware_TensorFold(t *testing.T) {
 				t.Fatalf("want 1 entry, got %d", len(entries))
 			}
 			got := entries[0].Tokens
-			if entries[0].Model != "m" || got.InputTokens != tt.input || got.OutputTokens != tt.output || got.CachedTokens != 0 {
+			if entries[0].Model != "m" || got.InputTokens != tt.input || got.GeneratedTokens != tt.output || got.OutputTokens+got.ReasoningTokens != tt.output || got.CachedTokens != 0 {
 				t.Fatalf("recorded activity = %+v", entries[0])
 			}
 			if want := tt.wantPrompt; math.Abs(got.PromptPerSecond-want) > 1e-9 {
@@ -627,4 +635,673 @@ func TestMetricsMonitor_NoCaptureHeaderFlag(t *testing.T) {
 	if e := record("", grant.FullAccess...); !e.HasCapture {
 		t.Error("full access must not include skipCapture")
 	}
+}
+
+func TestServer_MetricsMiddleware_PromptTimingIncludesCache(t *testing.T) {
+	const fullTiming = `{"timings":{"prompt_n":4118,"cache_n":4096,"predicted_n":16,"prompt_per_second":617}}`
+	const browserTiming = `{"timings":{"prompt_n":22,"cache_n":4096,"predicted_n":16,"prompt_per_second":617}}`
+	const usageOnly = `{"usage":{"input_tokens":22,"cache_read_input_tokens":4096,"output_tokens":16}}`
+	for _, tc := range []struct {
+		name, body, contentType string
+		marked                  bool
+	}{
+		{"native JSON", fullTiming, "application/json", true},
+		{"native stream without usage", "data: " + fullTiming + "\n\ndata: [DONE]\n\n", "text/event-stream", true},
+		{"browser stream", "data: " + browserTiming + "\n\ndata: [DONE]\n\n", "text/event-stream", false},
+		{"usage without timings", usageOnly, "application/json", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mm := newTestMetricsMonitor(t, logmon.NewWriter(io.Discard), 10, 0)
+			cfg := config.Config{Models: map[string]config.ModelConfig{"m": {}}}
+			handler := chain.New(CreateMetricsMiddleware(mm, cfg)).ThenFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", tc.contentType)
+				if tc.marked {
+					w.Header().Set(promptTimingIncludesCacheHeader, "1")
+				}
+				io.WriteString(w, tc.body)
+			})
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, chatRequest("m"))
+			require.Equal(t, http.StatusOK, w.Code)
+			require.Equal(t, tc.body, w.Body.String())
+			require.Empty(t, w.Result().Header.Get(promptTimingIncludesCacheHeader))
+			entries := metricsEntries(t, mm)
+			require.Len(t, entries, 1)
+			require.Equal(t, 4118, entries[0].Tokens.InputTokens)
+			require.Equal(t, 4096, entries[0].Tokens.CachedTokens)
+			require.Equal(t, 22, entries[0].Tokens.InputTokens-entries[0].Tokens.CachedTokens)
+		})
+	}
+}
+
+func TestServer_ProcessStreamingResponse_WrappedResponsesUsage(t *testing.T) {
+	body := []byte("data: {\"event\":\"response.completed\",\"data\":{\"response\":{\"usage\":{\"input_tokens\":80,\"output_tokens\":25},\"metrics\":{\"mean_itl_ms\":20}}}}\n\n")
+	entry, err := usage.Extract(hint.Unknown, "/v1/chat/completions", "text/event-stream", body, time.Now())
+	splitGeneratedTokens(&entry.Tokens)
+	if err != nil {
+		t.Fatalf("processStreamingResponse: %v", err)
+	}
+	if entry.Tokens.InputTokens != 80 || entry.Tokens.GeneratedTokens != 25 || entry.Tokens.OutputTokens != 25 {
+		t.Fatalf("tokens = %+v", entry.Tokens)
+	}
+	if entry.Tokens.TokensPerSecond != 50 {
+		t.Errorf("TokensPerSecond = %v, want 50", entry.Tokens.TokensPerSecond)
+	}
+}
+
+func TestServer_ProcessStreamingResponse_AuthoritativeReasoningZero(t *testing.T) {
+	body := []byte("data: {\"response\":{\"usage\":{\"input_tokens\":8,\"output_tokens\":5,\"output_tokens_details\":{\"reasoning_tokens\":0}}}}\n\n")
+	entry, err := usage.Extract(hint.Unknown, "/v1/chat/completions", "text/event-stream", body, time.Now())
+	splitGeneratedTokens(&entry.Tokens)
+	if err != nil {
+		t.Fatalf("processStreamingResponse: %v", err)
+	}
+	if entry.Tokens.ReasoningTokens < 0 {
+		t.Fatal("numeric reasoning zero was not treated as authoritative")
+	}
+	if entry.Tokens.GeneratedTokens != 5 || entry.Tokens.ReasoningTokens != 0 || entry.Tokens.OutputTokens != 5 {
+		t.Fatalf("tokens = %+v", entry.Tokens)
+	}
+}
+
+func TestServer_ProcessStreamingResponse_AuthoritativeTokenZeros(t *testing.T) {
+	body := []byte("data: {\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":2},\"completion_tokens_details\":{\"reasoning_tokens\":3}}}\n\n" +
+		"data: {\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"prompt_tokens_details\":{\"cached_tokens\":0},\"completion_tokens_details\":{\"reasoning_tokens\":0}}}\n\n")
+	entry, err := usage.Extract(hint.Unknown, "/v1/chat/completions", "text/event-stream", body, time.Now())
+	splitGeneratedTokens(&entry.Tokens)
+	if err != nil {
+		t.Fatalf("processStreamingResponse: %v", err)
+	}
+	if entry.Tokens.ReasoningTokens < 0 {
+		t.Fatal("numeric reasoning zero was not treated as authoritative")
+	}
+	if entry.Tokens.InputTokens != 0 || entry.Tokens.GeneratedTokens != 0 ||
+		entry.Tokens.CachedTokens != 0 || entry.Tokens.ReasoningTokens != 0 || entry.Tokens.OutputTokens != 0 {
+		t.Fatalf("tokens = %+v", entry.Tokens)
+	}
+}
+
+func TestServer_ProcessStreamingResponse_NullTokensDoNotOverride(t *testing.T) {
+	body := []byte("data: {\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":2},\"completion_tokens_details\":{\"reasoning_tokens\":3}}}\n\n" +
+		"data: {\"usage\":{\"prompt_tokens\":null,\"completion_tokens\":null,\"prompt_tokens_details\":{\"cached_tokens\":null},\"completion_tokens_details\":{\"reasoning_tokens\":null}}}\n\n")
+	entry, err := usage.Extract(hint.Unknown, "/v1/chat/completions", "text/event-stream", body, time.Now())
+	splitGeneratedTokens(&entry.Tokens)
+	if err != nil {
+		t.Fatalf("processStreamingResponse: %v", err)
+	}
+	if entry.Tokens.InputTokens != 8 || entry.Tokens.GeneratedTokens != 5 ||
+		entry.Tokens.CachedTokens != 2 || entry.Tokens.ReasoningTokens != 3 || entry.Tokens.OutputTokens != 2 {
+		t.Fatalf("tokens = %+v", entry.Tokens)
+	}
+}
+
+func TestServer_RecordMetrics_WrappedResponsesUsage(t *testing.T) {
+	mm := newTestMetricsMonitor(t, logmon.NewWriter(io.Discard), 10, 0)
+	r := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	w := httptest.NewRecorder()
+	copier := newBodyCopier(w)
+	copier.Header().Set("Content-Type", "application/json")
+	copier.WriteHeader(http.StatusOK)
+	copier.Write([]byte(`{"data":{"response":{"usage":{"input_tokens":120,"output_tokens":45}}}}`))
+
+	mm.record("m", hint.TaskChat, r, copier, 0, nil, nil)
+
+	entries := metricsEntries(t, mm)
+	if len(entries) != 1 {
+		t.Fatalf("want 1 entry, got %d", len(entries))
+	}
+	if entries[0].Tokens.InputTokens != 120 || entries[0].Tokens.GeneratedTokens != 45 || entries[0].Tokens.OutputTokens != 45 {
+		t.Fatalf("tokens = %+v", entries[0].Tokens)
+	}
+}
+
+func TestServer_ParseMetrics_ReasoningTokens(t *testing.T) {
+	tests := []struct {
+		name              string
+		usage             string
+		wantGenerated     int
+		wantReasoning     int
+		wantOutput        int
+		wantAuthoritative bool
+	}{
+		{
+			name:              "chat completions",
+			usage:             `{"completion_tokens":21,"completion_tokens_details":{"reasoning_tokens":8}}`,
+			wantGenerated:     21,
+			wantReasoning:     8,
+			wantOutput:        13,
+			wantAuthoritative: true,
+		},
+		{
+			name:              "responses",
+			usage:             `{"output_tokens":12,"output_tokens_details":{"reasoning_tokens":3}}`,
+			wantGenerated:     12,
+			wantReasoning:     3,
+			wantOutput:        9,
+			wantAuthoritative: true,
+		},
+		{
+			name:              "authoritative zero",
+			usage:             `{"completion_tokens":5,"completion_tokens_details":{"reasoning_tokens":0}}`,
+			wantGenerated:     5,
+			wantReasoning:     0,
+			wantOutput:        5,
+			wantAuthoritative: true,
+		},
+		{
+			name:              "null is missing",
+			usage:             `{"completion_tokens":5,"completion_tokens_details":{"reasoning_tokens":null}}`,
+			wantGenerated:     5,
+			wantReasoning:     -1,
+			wantOutput:        5,
+			wantAuthoritative: false,
+		},
+		{
+			name:              "reasoning is clamped",
+			usage:             `{"completion_tokens":5,"completion_tokens_details":{"reasoning_tokens":8}}`,
+			wantGenerated:     5,
+			wantReasoning:     5,
+			wantOutput:        0,
+			wantAuthoritative: true,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			entry, err := usage.Extract(hint.Unknown, "/v1/chat/completions", "application/json", []byte(`{"usage":`+test.usage+`}`), time.Now())
+			splitGeneratedTokens(&entry.Tokens)
+			if err != nil {
+				t.Fatalf("parseMetrics: %v", err)
+			}
+			if entry.Tokens.GeneratedTokens != test.wantGenerated ||
+				entry.Tokens.ReasoningTokens != test.wantReasoning ||
+				entry.Tokens.OutputTokens != test.wantOutput {
+				t.Fatalf("tokens = %+v", entry.Tokens)
+			}
+			if (entry.Tokens.ReasoningTokens >= 0) != test.wantAuthoritative {
+				t.Fatalf("reasoningTokensReported = %v, want %v", (entry.Tokens.ReasoningTokens >= 0), test.wantAuthoritative)
+			}
+		})
+	}
+}
+
+func TestServer_ExtractReasoningContent(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want string
+	}{
+		{"chat reasoning_content", `{"choices":[{"message":{"reasoning_content":"think"}}]}`, "think"},
+		{"chat reasoning", `{"choices":[{"message":{"reasoning":"think"}}]}`, "think"},
+		{"anthropic thinking", `{"content":[{"type":"thinking","thinking":"one"}]}`, "one"},
+		{"anthropic", `{"content":[{"type":"thinking","text":"one"},{"type":"text","text":"answer"},{"type":"thinking","text":"two"}]}`, "onetwo"},
+		{"responses wrapped", `{"data":{"response":{"output":[{"type":"reasoning","content":[{"type":"reasoning_text","text":"one"},{"type":"reasoning_text","text":"two"}]}]}}}`, "onetwo"},
+		{"responses summary", `{"output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"why"}]}]}`, "why"},
+		{"native", `{"reasoning_content":"think"}`, "think"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := extractReasoningContent([]byte(test.body)); got != test.want {
+				t.Fatalf("extractReasoningContent = %q, want %q", got, test.want)
+			}
+		})
+	}
+}
+
+func TestServer_ExtractStreamingReasoningContent(t *testing.T) {
+	body := []byte("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"one\"}}]}\n\n" +
+		"data: {\"delta\":{\"thinking\":\"two\"}}\n\n" +
+		"data: {\"data\":{\"type\":\"response.reasoning_text.delta\",\"delta\":\"three\"}}\n\n" +
+		"data: [DONE]\n\n")
+	if got := extractStreamingReasoningContent(body); got != "onetwothree" {
+		t.Fatalf("extractStreamingReasoningContent = %q", got)
+	}
+}
+
+func TestServer_ResolveReasoningTokenizerTarget(t *testing.T) {
+	cfg := config.Config{
+		Models: map[string]config.ModelConfig{
+			"local":  {Proxy: "http://127.0.0.1:8080/api/"},
+			"unsafe": {Proxy: "ftp://127.0.0.1/models"},
+		},
+		Peers: config.PeerDictionaryConfig{
+			"remote": {
+				Proxy:  "https://peer.example/base/",
+				ApiKey: "secret",
+				Models: []string{"org/model"},
+			},
+		},
+	}
+
+	tests := []struct {
+		name       string
+		model      string
+		wantURL    string
+		wantAPIKey string
+		wantOK     bool
+	}{
+		{"local", "local", "http://127.0.0.1:8080/api/tokenize", "", true},
+		{"peer fully qualified", "remote/org/model", "https://peer.example/base/upstream/org/model/tokenize", "secret", true},
+		{"peer unique bare name", "org/model", "https://peer.example/base/upstream/org/model/tokenize", "secret", true},
+		{"unsupported local scheme", "unsafe", "", "", false},
+		{"unknown", "missing", "", "", false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			target, ok := resolveReasoningTokenizerTarget(cfg, test.model)
+			if ok != test.wantOK || target.URL != test.wantURL || target.APIKey != test.wantAPIKey {
+				t.Fatalf("target = %+v, ok=%v", target, ok)
+			}
+		})
+	}
+}
+
+func TestMetricsMonitor_SkipReasoningAfterPeerChange(t *testing.T) {
+	cfg := config.Config{Peers: config.PeerDictionaryConfig{
+		"first": {Proxy: "http://127.0.0.1:1", Models: []string{"shared"}},
+	}}
+	target, ok := resolveReasoningTokenizerTarget(cfg, "shared")
+	require.True(t, ok)
+	require.Equal(t, "first", target.PeerID)
+
+	mm := newTestMetricsMonitor(t, logmon.NewWriter(io.Discard), 10, 0)
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	ctx, h := hint.New(req.Context())
+	h.Route, h.PeerID = hint.RoutePeer, "second"
+	copier := newBodyCopier(httptest.NewRecorder())
+	copier.tokenizerTarget = target
+	copier.Header().Set("Content-Type", "application/json")
+	copier.Write([]byte(`{"choices":[{"message":{"reasoning_content":"think"}}],"usage":{"prompt_tokens":2,"completion_tokens":7}}`))
+	mm.record("shared", hint.TaskChat, req.WithContext(ctx), copier, captureAll, nil, nil)
+	rows := metricsEntries(t, mm)
+	require.Len(t, rows, 1)
+	require.Equal(t, "second", rows[0].PeerID)
+	require.Equal(t, 7, rows[0].Tokens.GeneratedTokens)
+	require.False(t, mm.asyncStarted, "reasoning must not go to the former peer")
+}
+
+func TestServer_TokenizeReasoning_VLLMFallbackAndPeerAuth(t *testing.T) {
+	var requests atomic.Int32
+	tokenizer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.Header.Get("Authorization") != "Bearer secret" || r.Header.Get("x-api-key") != "secret" {
+			t.Errorf("auth headers = %q, %q", r.Header.Get("Authorization"), r.Header.Get("x-api-key"))
+		}
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode payload: %v", err)
+			http.Error(w, "bad payload", http.StatusBadRequest)
+			return
+		}
+		if _, llamaRequest := payload["content"]; llamaRequest {
+			http.Error(w, "use vLLM shape", http.StatusBadRequest)
+			return
+		}
+		if payload["prompt"] != "reasoning" || payload["add_special_tokens"] != false {
+			t.Errorf("payload = %+v", payload)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"count":3}`))
+	}))
+	defer tokenizer.Close()
+
+	got, ok := tokenizeReasoning(context.Background(), tokenizer.Client(), reasoningTokenizerTarget{
+		URL:    tokenizer.URL,
+		APIKey: "secret",
+	}, "reasoning")
+	if !ok || got != 3 {
+		t.Fatalf("tokenizeReasoning = %d, %v", got, ok)
+	}
+	if requests.Load() != 2 {
+		t.Fatalf("requests = %d, want 2", requests.Load())
+	}
+}
+
+func TestServer_TokenizeReasoning_DoesNotFollowRedirects(t *testing.T) {
+	var redirectedRequests atomic.Int32
+	redirectTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirectedRequests.Add(1)
+		if r.Header.Get("Authorization") != "" || r.Header.Get("x-api-key") != "" {
+			t.Errorf("redirect leaked auth headers: %q, %q", r.Header.Get("Authorization"), r.Header.Get("x-api-key"))
+		}
+		w.Write([]byte(`{"tokens":[1]}`))
+	}))
+	defer redirectTarget.Close()
+
+	var tokenizerRequests atomic.Int32
+	tokenizer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tokenizerRequests.Add(1)
+		if r.Header.Get("Authorization") != "Bearer secret" || r.Header.Get("x-api-key") != "secret" {
+			t.Errorf("auth headers = %q, %q", r.Header.Get("Authorization"), r.Header.Get("x-api-key"))
+		}
+		http.Redirect(w, r, redirectTarget.URL, http.StatusTemporaryRedirect)
+	}))
+	defer tokenizer.Close()
+
+	client := newReasoningHTTPClient()
+	defer client.CloseIdleConnections()
+	if got, ok := tokenizeReasoning(context.Background(), client, reasoningTokenizerTarget{
+		URL:    tokenizer.URL,
+		APIKey: "secret",
+	}, "reasoning"); ok || got != 0 {
+		t.Fatalf("tokenizeReasoning = %d, %v", got, ok)
+	}
+	if tokenizerRequests.Load() != 2 {
+		t.Fatalf("tokenizer requests = %d, want 2", tokenizerRequests.Load())
+	}
+	if redirectedRequests.Load() != 0 {
+		t.Fatalf("redirected requests = %d, want 0", redirectedRequests.Load())
+	}
+}
+
+func TestServer_TokenizeReasoning_RejectsUnsupportedScheme(t *testing.T) {
+	if got, ok := tokenizeReasoning(context.Background(), newReasoningHTTPClient(), reasoningTokenizerTarget{
+		URL: "ftp://peer.example/tokenize",
+	}, "reasoning"); ok || got != 0 {
+		t.Fatalf("tokenizeReasoning = %d, %v", got, ok)
+	}
+}
+
+func TestMetricsMonitor_ReasoningUpdateWithoutCaptures(t *testing.T) {
+	tokenizer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"tokens":[1,2,3]}`))
+	}))
+	defer tokenizer.Close()
+
+	mm := newTestMetricsMonitor(t, logmon.NewWriter(io.Discard), 10, 0)
+	r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	w := httptest.NewRecorder()
+	copier := newBodyCopier(w)
+	copier.Header().Set("Content-Type", "application/json")
+	copier.Write([]byte(`{"choices":[{"message":{"reasoning_content":"think"}}],"usage":{"prompt_tokens":2,"completion_tokens":7}}`))
+	copier.tokenizerTarget = reasoningTokenizerTarget{URL: tokenizer.URL}
+	mm.record("m", hint.TaskChat, r, copier, captureAll, nil, nil)
+
+	deadline := time.Now().Add(time.Second)
+	for {
+		entries := metricsEntries(t, mm)
+		if len(entries) == 1 && entries[0].Tokens.ReasoningTokens == 3 {
+			if entries[0].Tokens.GeneratedTokens != 7 || entries[0].Tokens.OutputTokens != 4 {
+				t.Fatalf("tokens = %+v", entries[0].Tokens)
+			}
+			if entries[0].HasCapture {
+				t.Fatal("capture should remain disabled")
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("reasoning update did not persist: %+v", entries)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestMetricsMonitor_WrappedResponsesReasoning(t *testing.T) {
+	tokenizer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			Content string `json:"content"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.Content != "why now" {
+			t.Errorf("reasoning request = %q, err=%v", request.Content, err)
+		}
+		io.WriteString(w, `{"count":2}`)
+	}))
+	defer tokenizer.Close()
+
+	mm := newTestMetricsMonitor(t, logmon.NewWriter(io.Discard), 10, 0)
+	r := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	copier := newBodyCopier(httptest.NewRecorder())
+	copier.tokenizerTarget = reasoningTokenizerTarget{URL: tokenizer.URL}
+	copier.Header().Set("Content-Type", "text/event-stream")
+	io.WriteString(copier, `data:{"event":"response.reasoning_text.delta","data":{"delta":"why"}}
+
+data: {"type":"response.reasoning_summary_text.delta","data":{"delta":" now"}}
+
+data: {"event":"response.output_text.delta","data":{"delta":"answer"}}
+
+data: {"event":"response.completed","data":{"response":{"usage":{"output_tokens":7}}}}
+
+data: [DONE]
+
+`)
+	mm.record("m", hint.TaskChat, r, copier, 0, nil, nil)
+	require.Eventually(t, func() bool {
+		entries := metricsEntries(t, mm)
+		return len(entries) == 1 && entries[0].Tokens.GeneratedTokens == 7 &&
+			entries[0].Tokens.ReasoningTokens == 2 && entries[0].Tokens.OutputTokens == 5
+	}, 2*time.Second, 5*time.Millisecond)
+}
+
+func TestMetricsMonitor_AuthoritativeReasoningZeroSkipsTokenizer(t *testing.T) {
+	called := make(chan struct{}, 1)
+	tokenizer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called <- struct{}{}
+		w.Write([]byte(`{"tokens":[1]}`))
+	}))
+	defer tokenizer.Close()
+
+	mm := newTestMetricsMonitor(t, nil, 10, 0)
+	r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	w := httptest.NewRecorder()
+	copier := newBodyCopier(w)
+	copier.Header().Set("Content-Type", "application/json")
+	copier.Write([]byte(`{"choices":[{"message":{"reasoning_content":"should not tokenize"}}],"usage":{"completion_tokens":5,"completion_tokens_details":{"reasoning_tokens":0}}}`))
+	copier.tokenizerTarget = reasoningTokenizerTarget{URL: tokenizer.URL}
+	mm.record("m", hint.TaskChat, r, copier, 0, nil, nil)
+
+	select {
+	case <-called:
+		t.Fatal("tokenizer was called for an authoritative reasoning zero")
+	case <-time.After(50 * time.Millisecond):
+	}
+	entries := metricsEntries(t, mm)
+	if len(entries) != 1 || entries[0].Tokens.GeneratedTokens != 5 ||
+		entries[0].Tokens.ReasoningTokens != 0 || entries[0].Tokens.OutputTokens != 5 {
+		t.Fatalf("entries = %+v", entries)
+	}
+}
+
+func TestServer_ReasoningTokenizationProtectsModelDuringSwap(t *testing.T) {
+	if _, err := exec.LookPath("sleep"); err != nil {
+		t.Skip("requires sleep to stand in for a managed model process")
+	}
+	streamStarted := make(chan struct{})
+	finishStream := make(chan struct{})
+	tokenizerStarted := make(chan struct{})
+	finishTokenizer := make(chan struct{})
+	finishStreamOnce := sync.OnceFunc(func() { close(finishStream) })
+	finishTokenizerOnce := sync.OnceFunc(func() { close(finishTokenizer) })
+
+	inkling := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/chat/completions":
+			w.Header().Set("Content-Type", "text/event-stream")
+			io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"abcd\"}}]}\n\n")
+			w.(http.Flusher).Flush()
+			close(streamStarted)
+			<-finishStream
+			io.WriteString(w, "data: {\"usage\":{\"completion_tokens\":7}}\n\ndata: [DONE]\n\n")
+		case "/v1/models":
+			io.WriteString(w, `{"data":[]}`)
+		case "/tokenize":
+			close(tokenizerStarted)
+			<-finishTokenizer
+			io.WriteString(w, `{"tokens":[1,2,3]}`)
+		default:
+			t.Errorf("unexpected Inkling path %s", r.URL.Path)
+		}
+	}))
+	defer inkling.Close()
+	defer finishStreamOnce()
+	defer finishTokenizerOnce()
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, `{"usage":{"completion_tokens":1}}`)
+	}))
+	defer other.Close()
+
+	cfg := config.Config{Models: map[string]config.ModelConfig{
+		"inkling": {Cmd: "sleep 60", Proxy: inkling.URL, CheckEndpoint: "none", Memory: 6},
+		"other":   {Cmd: "sleep 60", Proxy: other.URL, CheckEndpoint: "none", Memory: 6},
+	}}
+	cfg.Routing.Router.Settings.Matrix = &config.MatrixConfig{Capacity: 10}
+	local, err := router.NewMatrix(cfg, logmon.NewGroup(io.Discard, true, true, true))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, local.Shutdown(time.Second)) })
+	mm := newTestMetricsMonitor(t, logmon.NewWriter(io.Discard), 10, 0)
+	handler := CreateMetricsMiddleware(mm, cfg)(local)
+	start := func(model string) <-chan *httptest.ResponseRecorder {
+		done := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, chatRequest(model))
+			done <- w
+		}()
+		return done
+	}
+	waitFor := func(ch <-chan struct{}, description string) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for " + description)
+		}
+	}
+
+	firstDone := start("inkling")
+	waitFor(streamStarted, "Inkling stream")
+	secondDone := start("other")
+	finishStreamOnce()
+	waitFor(tokenizerStarted, "Inkling tokenizer")
+	select {
+	case response := <-firstDone:
+		require.Equal(t, http.StatusOK, response.Code)
+		require.Contains(t, response.Body.String(), "[DONE]")
+	case <-time.After(2 * time.Second):
+		t.Fatal("tokenizer held up the completed HTTP response")
+	}
+	require.Equal(t, process.StateReady, local.RunningModels()["inkling"])
+	select {
+	case <-secondDone:
+		t.Fatal("competing request evicted Inkling while tokenization was pending")
+	case <-time.After(30 * time.Millisecond):
+	}
+	finishTokenizerOnce()
+	select {
+	case response := <-secondDone:
+		require.Equal(t, http.StatusOK, response.Code)
+	case <-time.After(2 * time.Second):
+		t.Fatal("competing request did not run after tokenization")
+	}
+	require.Eventually(t, func() bool {
+		for _, entry := range metricsEntries(t, mm) {
+			if entry.Model == "inkling" {
+				return entry.Tokens.ReasoningTokens == 3 && entry.Tokens.OutputTokens == 4
+			}
+		}
+		return false
+	}, 2*time.Second, 5*time.Millisecond)
+}
+
+func TestMetricsMonitor_ReasoningUpdatesAreConcurrencyBounded(t *testing.T) {
+	started := make(chan struct{}, maxConcurrentReasoningUpdates+1)
+	release := make(chan struct{})
+	tokenizer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		started <- struct{}{}
+		<-release
+		w.Write([]byte(`{"tokens":[1]}`))
+	}))
+	defer tokenizer.Close()
+
+	mm := newTestMetricsMonitor(t, nil, 10, 0)
+	target := reasoningTokenizerTarget{URL: tokenizer.URL}
+	for range maxConcurrentReasoningUpdates + 1 {
+		entry, ok := mm.queueMetrics(ActivityLogEntry{Tokens: TokenMetrics{
+			GeneratedTokens: 5,
+			OutputTokens:    5,
+		}})
+		if !ok {
+			t.Fatal("queueMetrics failed")
+		}
+		mm.queueReasoningUpdate(entry.ID, target, "think", nil)
+	}
+	for range maxConcurrentReasoningUpdates {
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for tokenizer requests")
+		}
+	}
+	select {
+	case <-started:
+		t.Fatalf("more than %d tokenizer requests ran concurrently", maxConcurrentReasoningUpdates)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("queued tokenizer request did not run after a worker became available")
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		entries := metricsEntries(t, mm)
+		updated := len(entries) == maxConcurrentReasoningUpdates+1
+		for _, entry := range entries {
+			updated = updated && entry.Tokens.ReasoningTokens == 1 && entry.Tokens.OutputTokens == 4
+		}
+		if updated {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("queued reasoning updates did not persist: %+v", entries)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := mm.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
+func TestMetricsMonitor_ReasoningLeaseReleasedOnQueueFullAndShutdown(t *testing.T) {
+	started := make(chan struct{}, maxConcurrentReasoningUpdates)
+	release := make(chan struct{})
+	tokenizer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		started <- struct{}{}
+		<-release
+		io.WriteString(w, `{"count":1}`)
+	}))
+	defer tokenizer.Close()
+	defer close(release)
+
+	mm := newTestMetricsMonitor(t, nil, 10, 0)
+	mm.asyncJobs = make(chan reasoningUpdate, 1)
+	target := reasoningTokenizerTarget{URL: tokenizer.URL}
+	for id := range maxConcurrentReasoningUpdates {
+		mm.queueReasoningUpdate(id, target, "think", nil)
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("tokenizer worker did not start")
+		}
+	}
+	newLease := func() (*swaputil.ModelResponseLease, *atomic.Int32) {
+		ctx, lease := swaputil.WithModelResponseLease(context.Background())
+		released := &atomic.Int32{}
+		swaputil.ReleaseModelAfterResponse(ctx, func() { released.Add(1) })
+		return lease, released
+	}
+	queued, queuedReleased := newLease()
+	mm.queueReasoningUpdate(5, target, "think", queued)
+	require.Zero(t, queuedReleased.Load())
+	dropped, droppedReleased := newLease()
+	mm.queueReasoningUpdate(6, target, "think", dropped)
+	require.EqualValues(t, 1, droppedReleased.Load(), "a full queue must release immediately")
+
+	require.NoError(t, mm.Close())
+	require.Eventually(t, func() bool { return queuedReleased.Load() == 1 }, time.Second, time.Millisecond)
+	queued.Release()
+	dropped.Release()
+	require.EqualValues(t, 1, queuedReleased.Load())
+	require.EqualValues(t, 1, droppedReleased.Load())
 }

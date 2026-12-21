@@ -75,6 +75,10 @@ type Server struct {
 	// alongside the new one.
 	capcompatCancel context.CancelFunc
 
+	startup       *startupTimings
+	startupCancel context.CancelFunc
+	llamaChat     *llamaChat
+
 	// tools is the MCP tool surface served at /api/mcp. Providers are
 	// aggregated here rather than enumerated in the handler, so a future
 	// provider that proxies an upstream MCP endpoint plugs in without
@@ -87,8 +91,9 @@ type Server struct {
 	// locks says which local models may not serve requests.
 	locks *lock.Locks
 
-	local router.LocalRouter
-	peer  router.PeerRouter
+	local        router.LocalRouter
+	peer         router.PeerRouter
+	requestOrder *requestOrder
 
 	mux     *http.ServeMux
 	handler http.Handler
@@ -178,6 +183,7 @@ var modelPostJSONRoutes = []string{
 	// see issue #728
 	"/v/chat/completions",
 	"/v/responses",
+	"/v/systemone",
 	"/v/completions",
 	"/v/messages",
 	"/v/messages/count_tokens",
@@ -234,6 +240,7 @@ var meteredRoutes = map[string]hint.Task{
 	"/v1/audio/transcriptions": hint.TaskTranscription,
 
 	"/v1/systemone":          hint.TaskDecision,
+	"/v/systemone":           hint.TaskDecision,
 	"/audioapi/v1/tasks/run": hint.TaskAudio,
 
 	// a websocket, recorded once per session when it closes
@@ -345,6 +352,11 @@ func New(cfg config.Config, logs *logmon.Group, perfCtl *perf.Controller, st sto
 	})
 	s.capcompatCancel = event.On(s.onUpstreamDetected)
 
+	s.startup = newStartupTimings(shutdownCtx, cfg.Models, st.Cache(), logs.ProxyLogs)
+	s.startupCancel = event.On(func(e swaputil.ProcessStateChangeEvent) {
+		s.startup.record(shutdownCtx, e)
+	})
+
 	// SysProvider is constructed here because this is where perf and hardware
 	// are in scope; wiring those in later is a change to internal/mcptools.
 	providers := []mcptools.Provider{
@@ -360,6 +372,12 @@ func New(cfg config.Config, logs *logmon.Group, perfCtl *perf.Controller, st sto
 		return nil, fmt.Errorf("building the MCP tool registry: %w", err)
 	}
 	s.tools = tools
+	if cfg.Upstream.LlamaChat != nil {
+		s.llamaChat, err = newLlamaChat(*cfg.Upstream.LlamaChat, local, logs.ProxyLogs)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	s.routes()
 	return s, nil
@@ -411,41 +429,61 @@ func (s *Server) serveLocal(w http.ResponseWriter, r *http.Request) {
 	s.local.ServeHTTP(w, r)
 }
 
-func (s *Server) routeVia(w http.ResponseWriter, r *http.Request, modelID string, serveLocal http.HandlerFunc) {
-	local := s.local.Handles(modelID)
-	peer := !local && s.peer.Handles(modelID)
+// allowedRoute checks the model grant and local locks. An empty result means
+// that the error response has already been sent.
+func (s *Server) allowedRoute(w http.ResponseWriter, r *http.Request, modelID string) (local bool, peer *config.PeerTarget) {
+	local = s.local.Handles(modelID)
 
 	// A peer model can be asked for by its short name; check the grant
 	// against the fully qualified name it routes to, so the answer doesn't
 	// depend on which name the client used.
 	granted := modelID
-	if peer {
+	if !local && s.peer.Handles(modelID) {
+		peer = &config.PeerTarget{ModelID: modelID}
 		if peerID, peerModel, ok := s.cfg.ResolvePeerModel(modelID); ok {
+			peer.PeerID, peer.ModelID = peerID, peerModel
 			granted = config.PeerModelFQN(peerID, peerModel)
+		} else if len(s.cfg.Peers) > 0 {
+			// The entry disappeared after Handles checked the catalog.
+			peer = nil
 		}
 	}
 	if !canUseModel(r, granted) {
 		s.logs.ProxyLogs.Infof("forbidden: %s %s: model %s not granted", r.Method, r.URL.Path, granted)
 		swaputil.SendResponse(w, r, http.StatusForbidden, "forbidden: model not allowed: "+granted)
-		return
+		return false, nil
 	}
 
-	switch {
-	case local:
+	if local {
 		if err := s.locks.Check(modelID); err != nil {
 			if errors.Is(err, swaputil.ErrLocksUnreadable) {
 				s.logs.ProxyLogs.Errorf("refusing request for model %s: %v", modelID, err)
 			}
 			swaputil.SendError(w, r, err)
-			return
+			return false, nil
 		}
+	} else if peer == nil {
+		swaputil.SendError(w, r, router.ErrNoRouterFound)
+	}
+	return local, peer
+}
+
+func (s *Server) routeVia(w http.ResponseWriter, r *http.Request, modelID string, serveLocal http.HandlerFunc) {
+	local, peer := s.allowedRoute(w, r, modelID)
+	switch {
+	case local:
 		s.logs.ProxyLogs.Debugf("dispatch: using local process for model: %s", modelID)
 		serveLocal(w, r)
-	case peer:
-		s.logs.ProxyLogs.Debugf("dispatch: using peer for model: %s", granted)
+	case peer != nil:
+		data, ok := swaputil.ReadContext(r.Context())
+		if !ok {
+			data.Model, data.ModelID = modelID, modelID
+		}
+		data.GrantedPeer = peer
+		r = r.WithContext(swaputil.SetContext(r.Context(), data))
+		s.logs.ProxyLogs.Debugf("dispatch: using peer %s for model: %s", peer.PeerID, peer.ModelID)
+		swaputil.ReleaseRequestTurn(r.Context())
 		s.peer.ServeHTTP(w, r)
-	default:
-		swaputil.SendError(w, r, router.ErrNoRouterFound)
 	}
 }
 
@@ -487,13 +525,10 @@ func stripAudioAPIPrefix(r *http.Request) {
 // global CORS middleware.
 func (s *Server) routes() {
 
-	modelMWs := []chain.Middleware{createContentTypeMiddleware(s.cfg.MaxRequestBodyBytes())}
-	// globalConcurrencyLimit guards the top of the inference chain; a limit of
-	// 0 (the default) means no limit, so the handler is left out of the chain
-	// entirely rather than wrapping every request in a no-op semaphore.
-	if s.cfg.GlobalConcurrencyLimit > 0 {
-		modelMWs = append(modelMWs, CreateConcurrencyLimitMiddleware(s.cfg.GlobalConcurrencyLimit))
-	}
+	s.requestOrder = &requestOrder{}
+	orderMW := createRequestOrderMiddleware(s.requestOrder)
+	modelMWs := []chain.Middleware{orderMW, s.prepareModelRequest}
+	// Parsing happens concurrently; dispatch and any global permit are ordered.
 	modelMWs = append(modelMWs,
 		CreateProfileMiddleware(s),
 		CreateSelectorMiddleware(s),
@@ -507,7 +542,17 @@ func (s *Server) routes() {
 
 	mux := http.NewServeMux()
 	rt := newRouteTable(mux, CreateAuthMiddleware(s.authHooks, s.grantHooks, s.uiSessions, s.logs.ProxyLogs), s.logs.ProxyLogs)
-	dispatch := http.HandlerFunc(s.localPeerHandler)
+	var limit chain.Middleware
+	if s.cfg.GlobalConcurrencyLimit > 0 {
+		limit = CreateConcurrencyLimitMiddleware(s.cfg.GlobalConcurrencyLimit)
+	}
+	ordered := func(next http.Handler) http.Handler {
+		if limit != nil {
+			next = limit(next)
+		}
+		return waitRequestTurn(next)
+	}
+	dispatch := ordered(http.HandlerFunc(s.localPeerHandler))
 
 	for _, path := range modelPostJSONRoutes {
 		rt.handle("POST "+path, grant.Inference, modelChain.Then(dispatch))
@@ -524,7 +569,7 @@ func (s *Server) routes() {
 			h = deferRealtimeModel(h)
 		case "/props":
 			// autoload=false must not start the model; see props.go.
-			h = modelChain.ThenFunc(s.handleProps)
+			h = modelChain.Then(ordered(http.HandlerFunc(s.handleProps)))
 		}
 		rt.handle("GET "+path, grant.Inference, h)
 	}
@@ -555,24 +600,26 @@ func (s *Server) routes() {
 
 	// Upstream passthrough. Meter only the model-dispatched endpoints that can
 	// produce token usage/timings.
-	upstreamChain := chain.New(
+	upstreamChain := chain.New(orderMW,
 		CreateProfileMiddleware(s),
+		s.checkUpstreamUpload,
 		CreateUpstreamInflightMiddleware(s.inflight, s.cfg),
+		CreateFilterMiddleware(s.cfg),
 		CreateMetricsMiddleware(s.metrics, s.cfg),
 	)
 	rt.publicFunc("GET /upstream", handleUpstreamRedirect)
-	rt.handle("/upstream/{upstreamPath...}", grant.Upstream, upstreamChain.ThenFunc(s.handleUpstream))
+	rt.handle("/upstream/{upstreamPath...}", grant.Upstream, upstreamChain.Then(waitRequestTurn(http.HandlerFunc(s.handleUpstream))))
 
 	// ComfyUI compatibility passthrough. This uses the fixed comfyui_auto model,
 	// whose compatibility settings are applied while loading config. A GET to
 	// /ws may not start an unloaded model.
 	rt.handleFunc("/comfyui", grant.Upstream, handleComfyUIRedirect)
-	rt.handleFunc("/comfyui/{comfyPath...}", grant.Upstream, s.handleComfyUI)
+	rt.handle("/comfyui/{comfyPath...}", grant.Upstream, orderMW(waitRequestTurn(http.HandlerFunc(s.handleComfyUI))))
 
 	// audio.cpp UI passthrough. This uses the fixed audiocpp_auto model so
 	// requests do not have to name a model.
 	rt.handleFunc("/audiocpp", grant.Upstream, handleAudioCppRedirect)
-	rt.handleFunc("/audiocpp/{audioCppPath...}", grant.Upstream, s.handleAudioCpp)
+	rt.handle("/audiocpp/{audioCppPath...}", grant.Upstream, orderMW(waitRequestTurn(http.HandlerFunc(s.handleAudioCpp))))
 
 	// API consumed by the UI.
 	rt.handleFunc("POST /api/models/unload", grant.Operator, s.handleAPIUnloadAll)
@@ -587,6 +634,7 @@ func (s *Server) routes() {
 	rt.handleFunc("GET /api/events", grant.Operator, s.handleAPIEvents)
 	rt.handleFunc("GET /api/events/logs", grant.Operator, s.handleAPILogEvents)
 	rt.handleFunc("GET /api/metrics/activity", grant.Operator, s.handleAPIActivity)
+	rt.handleFunc("GET /api/metrics/models", grant.Operator, s.handleAPIActivityModels)
 	rt.handleFunc("GET /api/metrics/stats", grant.Operator, s.handleAPIActivityStats)
 	rt.handleFunc("GET /api/metrics/overview", grant.Operator, s.handleAPIActivityOverview)
 	rt.handleFunc("GET /api/metrics/diagnostics", grant.Operator, s.handleAPIActivityDiagnostics)
@@ -647,30 +695,28 @@ func (s *Server) ServeTailcatHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if inference && r.Method != http.MethodOptions {
-		// Normalize first so the model lookup sees the same body format the
-		// model chain will. A body over the size cap gets a 413 so the client
-		// knows to send less; other body errors look like an unknown model.
-		if bodyErr := prepareModelBody(w, r, s.cfg.MaxRequestBodyBytes()); bodyErr != nil {
-			if bodyErr.status == http.StatusRequestEntityTooLarge {
-				swaputil.SendResponse(w, r, bodyErr.status, bodyErr.message)
-				return
-			}
-			http.NotFound(w, r)
-			return
-		}
-		model, err := swaputil.ExtractModel(r)
-		if bodyErr := bodyTooLargeFrom(err); bodyErr != nil {
-			swaputil.SendResponse(w, r, bodyErr.status, bodyErr.message)
-			return
-		}
-		if err != nil || !tailcatModelAllowed(tc.Models, model) {
-			http.NotFound(w, r)
-			return
-		}
+	// GET must be checked before a possible realtime websocket upgrade.
+	// POST enters the normal FIFO and reads its body only after HTTP auth.
+	if inference && r.Method == http.MethodGet && !s.checkTailcatModel(w, r) {
+		return
 	}
 	r = r.WithContext(context.WithValue(r.Context(), tailcatRequestContextKey{}, true))
 	s.handler.ServeHTTP(w, r)
+}
+
+// checkTailcatModel applies the allowlist to the original public model ID,
+// before any profile pin or selector replaces it.
+func (s *Server) checkTailcatModel(w http.ResponseWriter, r *http.Request) bool {
+	model, err := swaputil.ExtractModel(r)
+	if bodyErr := bodyTooLargeFrom(err); bodyErr != nil {
+		swaputil.SendResponse(w, r, bodyErr.status, bodyErr.message)
+		return false
+	}
+	if err != nil || !tailcatModelAllowed(s.cfg.Tailcat.Models, model) {
+		http.NotFound(w, r)
+		return false
+	}
+	return true
 }
 
 // tailcatClientAllowed reports whether the request's authenticated Tailcat
@@ -757,6 +803,9 @@ func (s *Server) Shutdown(timeout time.Duration) error {
 	if s.capcompatCancel != nil {
 		s.capcompatCancel()
 	}
+	if s.startupCancel != nil {
+		s.startupCancel()
+	}
 
 	var wg sync.WaitGroup
 	var mu sync.Mutex
@@ -767,6 +816,11 @@ func (s *Server) Shutdown(timeout time.Duration) error {
 	// a provider holds upstream connections or subprocesses.
 	if err := s.tools.Shutdown(timeout); err != nil {
 		errs = append(errs, err)
+	}
+	if s.llamaChat != nil {
+		if err := s.llamaChat.close(); err != nil {
+			errs = append(errs, err)
+		}
 	}
 
 	for _, rt := range []router.Router{s.local, s.peer} {

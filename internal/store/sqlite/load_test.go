@@ -41,11 +41,11 @@ func TestStore_LoadReadsDoNotDelayWrites(t *testing.T) {
 	if _, err := st.db.write.ExecContext(ctx, `
 		WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i + 1 < ?)
 		INSERT INTO activity (ts_created, model_id, req_path, task, resp_status_code,
-		                      input_tokens, cache_tokens, output_tokens, duration_ms,
+		                      input_tokens, cache_tokens, generated_tokens, output_tokens, duration_ms,
 		                      prompt_per_second, tokens_per_second)
 		SELECT ? + i * ? / ?, 'model-' || (i % 8), '/v1/chat/completions', 'chat',
 		       CASE WHEN i % 50 = 0 THEN 500 ELSE 200 END,
-		       100 + i % 4000, i % 1000, 50 + i % 900, 200 + i % 20000,
+		       100 + i % 4000, i % 1000, 50 + i % 900, 50 + i % 900, 200 + i % 20000,
 		       500 + i % 1500, 20 + i % 80
 		FROM n`,
 		loadRows, start.Unix(), end.Unix()-start.Unix(), loadRows); err != nil {

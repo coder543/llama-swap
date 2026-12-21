@@ -21,7 +21,10 @@ type TokenMetrics struct {
 	DraftRounds int `json:"draft_rounds"`
 	// InputTokens is the whole prompt, cached tokens included.
 	InputTokens int `json:"input_tokens"`
-	// OutputTokens is every generated token, reasoning included.
+	// GeneratedTokens is every generated token, reasoning included.
+	GeneratedTokens int `json:"generated_tokens"`
+	// OutputTokens is the visible share in Activity. Usage extractors return
+	// the unsplit generation count here until the monitor records the row.
 	OutputTokens int `json:"output_tokens"`
 	// PromptMs and DecodeMs are the server-reported durations of the
 	// prefill and decode phases. Servers that split their timings report
@@ -33,12 +36,12 @@ type TokenMetrics struct {
 	// before prefill. Only Gufo reports either; -1 means not reported.
 	QueueMs        int `json:"queue_ms"`
 	CacheRestoreMs int `json:"cache_restore_ms"`
-	// ReasoningTokens is the reasoning share of OutputTokens.
+	// ReasoningTokens is the reasoning share of GeneratedTokens.
 	ReasoningTokens int `json:"reasoning_tokens"`
 	// PromptPerSecond is the prefill rate: uncached prompt tokens
 	// (InputTokens - CachedTokens) per second of prompt processing.
 	PromptPerSecond float64 `json:"prompt_per_second"`
-	// TokensPerSecond is the decode rate: OutputTokens per second of
+	// TokensPerSecond is the decode rate: GeneratedTokens per second of
 	// generation, prefill time excluded.
 	TokensPerSecond float64 `json:"tokens_per_second"`
 }
@@ -121,6 +124,8 @@ var activitySortKeys = []string{
 	"cached",
 	"prompt",
 	"generated",
+	"reasoning",
+	"output",
 	"drafted",
 	"draft_acc_per_round",
 	"draft_per_round",
@@ -173,12 +178,14 @@ type ActivityStatsQuery struct {
 
 // ActivityStats are aggregate totals and speed histograms over activity rows.
 type ActivityStats struct {
-	TotalRequests       int            `json:"total_requests"`
-	TotalInputTokens    int            `json:"total_input_tokens"`
-	TotalOutputTokens   int            `json:"total_output_tokens"`
-	TotalCacheTokens    int            `json:"total_cache_tokens"`
-	PromptHistogram     *HistogramData `json:"prompt_histogram"`
-	GenerationHistogram *HistogramData `json:"gen_histogram"`
+	TotalRequests        int            `json:"total_requests"`
+	TotalInputTokens     int            `json:"total_input_tokens"`
+	TotalGeneratedTokens int            `json:"total_generated_tokens"`
+	TotalReasoningTokens int            `json:"total_reasoning_tokens"`
+	TotalOutputTokens    int            `json:"total_output_tokens"`
+	TotalCacheTokens     int            `json:"total_cache_tokens"`
+	PromptHistogram      *HistogramData `json:"prompt_histogram"`
+	GenerationHistogram  *HistogramData `json:"gen_histogram"`
 }
 
 // ActivityUsage sums the reported token counts and counts recorded requests.

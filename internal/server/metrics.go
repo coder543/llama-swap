@@ -28,6 +28,20 @@ import (
 type TokenMetrics = store.TokenMetrics
 type ActivityLogEntry = store.ActivityLogEntry
 
+const (
+	maxConcurrentReasoningUpdates   = 4
+	maxPendingReasoningUpdates      = 64
+	promptTimingIncludesCacheHeader = "X-Llama-Swap-Prompt-Timing-Includes-Cache"
+)
+
+type reasoningUpdate struct {
+	entryID   int
+	target    reasoningTokenizerTarget
+	reasoning string
+	ctx       context.Context
+	finish    func()
+}
+
 // ActivityLogEvent carries a single activity log entry to event subscribers.
 type ActivityLogEvent struct {
 	Metrics ActivityLogEntry
@@ -56,10 +70,19 @@ type metricsMonitor struct {
 	// pruneCh wakes the prune goroutine. It holds one pending request, so
 	// many captures written while a prune runs cause one more prune, not
 	// one each. Nil when captures are disabled.
-	pruneCh   chan struct{}
-	pruneStop context.CancelFunc
-	pruneDone chan struct{}
-	closeOnce sync.Once
+	pruneCh    chan struct{}
+	pruneStop  context.CancelFunc
+	pruneDone  chan struct{}
+	closeOnce  sync.Once
+	httpClient *http.Client
+
+	asyncCtx     context.Context
+	asyncCancel  context.CancelFunc
+	asyncMu      sync.Mutex
+	asyncClosed  bool
+	asyncStarted bool
+	asyncWG      sync.WaitGroup
+	asyncJobs    chan reasoningUpdate
 }
 
 // capturePruneTimeout bounds one background prune. A prune after
@@ -71,7 +94,13 @@ func newMetricsMonitor(logger *logmon.Monitor, maxMetrics int, captureBufferMB i
 	if maxMetrics <= 0 {
 		maxMetrics = 1000
 	}
+	asyncCtx, asyncCancel := context.WithCancel(context.Background())
 	mm := &metricsMonitor{
+		httpClient:  newReasoningHTTPClient(),
+		asyncCtx:    asyncCtx,
+		asyncCancel: asyncCancel,
+		asyncJobs:   make(chan reasoningUpdate, maxPendingReasoningUpdates),
+
 		logger:         logger,
 		store:          st,
 		maxMetrics:     maxMetrics,
@@ -200,11 +229,16 @@ func (mp *metricsMonitor) debugf(format string, args ...any) {
 	}
 }
 
-// Close stops the capture prune goroutine, cancelling a prune in progress,
-// and waits for it to exit so the store can be closed after it. It is safe to
-// call more than once.
+// Close stops the tokenizer workers and capture pruner before the store
+// closes. It is safe to call more than once.
 func (mp *metricsMonitor) Close() error {
 	mp.closeOnce.Do(func() {
+		mp.asyncMu.Lock()
+		mp.asyncClosed = true
+		mp.asyncCancel()
+		mp.asyncMu.Unlock()
+		mp.asyncWG.Wait()
+		mp.httpClient.CloseIdleConnections()
 		if mp.pruneStop != nil {
 			mp.pruneStop()
 			<-mp.pruneDone
@@ -232,13 +266,6 @@ func activitySource(r *http.Request) string {
 	return "ip:" + host
 }
 
-// record parses a completed response body and stores/emits an activity entry.
-// Successful requests store a zstd+CBOR capture (when enabled) with cf
-// controlling which parts are retained. Failed (non-200) requests capture the
-// request only and set ErrorMsg to a description of the failure, so the error
-// can be inspected without storing unreadable raw response bytes. reqBody and
-// reqHeaders are the request data buffered before dispatch. task is the kind
-// of inference, from the metered route table.
 // newEntry starts the activity row for a finished request: what was asked,
 // who asked, where it was routed, and the request's metadata. It also returns
 // the upstream the router detected.
@@ -285,6 +312,7 @@ func (mp *metricsMonitor) newEntry(modelID string, task hint.Task, r *http.Reque
 func (mp *metricsMonitor) recordRealtime(modelID string, task hint.Task, r *http.Request, recorder *responseBodyCopier) {
 	tm, _ := mp.newEntry(modelID, task, r, recorder)
 	recorder.realtime.fill(&tm)
+	splitGeneratedTokens(&tm.Tokens)
 	stored, ok := mp.queueMetrics(tm)
 	if !ok {
 		return
@@ -292,10 +320,18 @@ func (mp *metricsMonitor) recordRealtime(modelID string, task hint.Task, r *http
 	mp.emitMetric(stored)
 }
 
+// record parses a completed response body and stores/emits an activity entry.
+// Successful requests store a zstd+CBOR capture (when enabled) with cf
+// controlling which parts are retained. Failed (non-200) requests capture the
+// request only and set ErrorMsg to a description of the failure, so the error
+// can be inspected without storing unreadable raw response bytes. reqBody and
+// reqHeaders are the request data buffered before dispatch. task is the kind
+// of inference, from the metered route table.
 func (mp *metricsMonitor) record(modelID string, task hint.Task, r *http.Request, recorder *responseBodyCopier, cf captureFields, reqBody []byte, reqHeaders map[string]string) {
 	tm, upstream := mp.newEntry(modelID, task, r, recorder)
 
 	queueAndEmit := func() {
+		recorder.lease.Release()
 		stored, ok := mp.queueMetrics(tm)
 		if !ok {
 			return
@@ -317,6 +353,7 @@ func (mp *metricsMonitor) record(modelID string, task hint.Task, r *http.Request
 	}
 
 	if recorder.Status() != http.StatusOK {
+		recorder.lease.Release()
 		mp.logger.Warnf("non-200 response, recording partial metrics: status=%d, path=%s", recorder.Status(), r.URL.Path)
 		decoded, decErr := mp.decodeResponseBody(recorder, r.URL.Path)
 		tm.ErrorMsg = failedErrorMessage(recorder.Status(), decoded, decErr)
@@ -351,13 +388,37 @@ func (mp *metricsMonitor) record(modelID string, task hint.Task, r *http.Request
 		body = decoded
 	}
 
+	isStreaming := strings.Contains(recorder.Header().Get("Content-Type"), "text/event-stream")
 	if u, err := usage.Extract(upstream, r.URL.Path, recorder.Header().Get("Content-Type"), body, recorder.StartTime()); err != nil {
 		mp.logger.Warnf("metrics: %v, path=%s, recording minimal metrics", err, r.URL.Path)
 	} else if u.Found {
 		tm.Tokens = u.Tokens
 		tm.DurationMs = u.DurationMs
+		// Splash includes cached tokens in prompt_n. Remove only the
+		// duplicate cache added by the llama.cpp timing parser.
+		if recorder.promptTimingIncludesCache && u.PromptAndCacheTiming && tm.Tokens.CachedTokens >= 0 && tm.Tokens.InputTokens-tm.Tokens.CachedTokens >= tm.Tokens.CachedTokens {
+			tm.Tokens.InputTokens -= tm.Tokens.CachedTokens
+		}
+		splitGeneratedTokens(&tm.Tokens)
+		if isStreaming {
+			applyObservedStreamingSpeeds(&tm, recorder.start, recorder.firstWrite, recorder.lastWrite)
+		}
 	}
 
+	var reasoning string
+	// A peer catalog refresh can reassign a short model name while queued.
+	// Only send reasoning back to the provider that actually served it.
+	if tm.Tokens.ReasoningTokens < 0 && tm.Tokens.GeneratedTokens > 0 &&
+		recorder.tokenizerTarget.URL != "" && recorder.tokenizerTarget.PeerID == tm.PeerID {
+		if isStreaming {
+			reasoning = extractStreamingReasoningContent(body)
+		} else {
+			reasoning = extractReasoningContent(body)
+		}
+	}
+	if reasoning == "" {
+		recorder.lease.Release()
+	}
 	tm.CaptureID = mp.newCaptureID(tm.Timestamp)
 	stored, ok := mp.queueMetrics(tm)
 	if !ok {
@@ -366,6 +427,35 @@ func (mp *metricsMonitor) record(modelID string, task hint.Task, r *http.Request
 	tm = stored
 	tm.HasCapture = mp.storeCapture(tm, r, recorder, cf, reqBody, reqHeaders, body)
 	mp.emitMetric(tm)
+	if reasoning != "" {
+		mp.queueReasoningUpdate(tm.ID, recorder.tokenizerTarget, reasoning, recorder.lease)
+		recorder.lease = nil // Ownership moved to the tokenizer job.
+	}
+}
+
+// Upstream usage counters include reasoning. Activity keeps that total
+// alongside the visible answer. Preserve -1 for unreported reasoning.
+func splitGeneratedTokens(t *TokenMetrics) {
+	t.GeneratedTokens = t.OutputTokens
+	if t.GeneratedTokens >= 0 && t.ReasoningTokens > 0 {
+		t.ReasoningTokens = min(t.ReasoningTokens, t.GeneratedTokens)
+		t.OutputTokens -= t.ReasoningTokens
+	}
+}
+
+func applyObservedStreamingSpeeds(metric *ActivityLogEntry, start, firstWrite, lastWrite time.Time) {
+	if metric.Tokens.PromptPerSecond < 0 && firstWrite.After(start) {
+		processedTokens := metric.Tokens.InputTokens
+		if cached := metric.Tokens.CachedTokens; cached >= 0 && cached <= processedTokens {
+			processedTokens -= cached
+		}
+		if processedTokens > 0 {
+			metric.Tokens.PromptPerSecond = float64(processedTokens) / firstWrite.Sub(start).Seconds()
+		}
+	}
+	if metric.Tokens.TokensPerSecond < 0 && metric.Tokens.GeneratedTokens > 1 && lastWrite.After(firstWrite) {
+		metric.Tokens.TokensPerSecond = float64(metric.Tokens.GeneratedTokens-1) / lastWrite.Sub(firstWrite).Seconds()
+	}
 }
 
 // storeCapture assembles a ReqRespCapture for the stored activity row tm,
@@ -505,11 +595,15 @@ func filterAcceptEncoding(acceptEncoding string) string {
 // it for metrics parsing. Status defaults to 200 until WriteHeader is called.
 type responseBodyCopier struct {
 	http.ResponseWriter
-	body        *bytes.Buffer
-	tee         io.Writer
-	status      int
-	wroteHeader bool
-	start       time.Time
+	body                      *bytes.Buffer
+	tee                       io.Writer
+	status                    int
+	wroteHeader               bool
+	start                     time.Time
+	firstWrite, lastWrite     time.Time
+	promptTimingIncludesCache bool
+	tokenizerTarget           reasoningTokenizerTarget
+	lease                     *swaputil.ModelResponseLease
 
 	// realtime, when set, taps the connection Hijack hands out so a
 	// /v1/realtime websocket can be tallied. See realtime.go.
@@ -537,6 +631,11 @@ func (w *responseBodyCopier) Write(b []byte) (int, error) {
 	if w.status == http.StatusSwitchingProtocols {
 		return w.ResponseWriter.Write(b)
 	}
+	now := time.Now()
+	if w.firstWrite.IsZero() {
+		w.firstWrite = now
+	}
+	w.lastWrite = now
 	return w.tee.Write(b)
 }
 
@@ -552,6 +651,8 @@ func (w *responseBodyCopier) WriteHeader(statusCode int) {
 	}
 	w.wroteHeader = true
 	w.status = statusCode
+	w.promptTimingIncludesCache = w.Header().Get(promptTimingIncludesCacheHeader) == "1"
+	w.Header().Del(promptTimingIncludesCacheHeader)
 	w.ResponseWriter.WriteHeader(statusCode)
 }
 

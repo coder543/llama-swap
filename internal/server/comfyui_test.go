@@ -281,3 +281,38 @@ func TestServer_ComfyUIIgnorePaths(t *testing.T) {
 		}
 	}
 }
+
+func TestServer_NoAutoloadSurvivesDispatch(t *testing.T) {
+	id := config.ComfyUIModelID
+	local := newStubRouter([]string{id}, "")
+	local.running = map[string]process.ProcessState{id: process.StateReady}
+	s := newTestServerWithConfig(config.Config{
+		Models:   map[string]config.ModelConfig{id: {}},
+		Upstream: config.UpstreamConfig{IgnorePaths: config.DefaultUpstreamIgnorePaths()},
+	}, local, newStubRouter(nil, ""))
+	// Simulate a model evicted by earlier work after the HTTP readiness check.
+	local.serveHTTP = func(w http.ResponseWriter, r *http.Request) {
+		if data, ok := swaputil.ReadContext(r.Context()); ok && data.NoAutoload {
+			swaputil.SendError(w, r, swaputil.ErrAutoloadDisabled)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}
+	for _, tc := range []struct {
+		method, path string
+		status       int
+	}{
+		{"GET", "/comfyui/api/jobs", http.StatusConflict},
+		{"POST", "/comfyui/api/jobs", http.StatusOK},
+		{"GET", "/props?autoload=false&model=" + id, http.StatusConflict},
+		{"GET", "/props?model=" + id, http.StatusOK},
+		{"GET", "/upstream/" + id + "/app.js", http.StatusConflict},
+		{"GET", "/upstream/" + id + "/", http.StatusOK},
+	} {
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, nil))
+		if w.Code != tc.status {
+			t.Errorf("%s %s: got %d want %d", tc.method, tc.path, w.Code, tc.status)
+		}
+	}
+}

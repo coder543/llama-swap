@@ -196,6 +196,7 @@ func TestServer_PassthroughHTTP2NoticesClientGoneWhileWaiting(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	req.Header.Set("Content-Type", "application/json")
 	go func() {
 		if resp, err := srv.Client().Do(req); err == nil {
 			resp.Body.Close()
@@ -239,7 +240,7 @@ func TestServer_PassthroughPausedRefusesBeforeReadingBody(t *testing.T) {
 	// Only part of the announced body is sent. It is announced as 1 MiB because
 	// net/http itself reads the rest of a smaller unread body before it writes
 	// the response.
-	fmt.Fprintf(conn, "POST /upstream/m1/v1/nothing HTTP/1.1\r\nHost: test\r\nContent-Length: %d\r\n\r\npart", 1<<20)
+	fmt.Fprintf(conn, "POST /upstream/m1/v1/chat/completions HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\npart", 1<<20)
 
 	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
@@ -249,6 +250,56 @@ func TestServer_PassthroughPausedRefusesBeforeReadingBody(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusServiceUnavailable)
+	}
+}
+
+func TestServer_PassthroughFilterBodyLimit(t *testing.T) {
+	local := newStubRouter([]string{"m1"}, "")
+	payload := strings.Repeat("x", (1<<20)+32)
+	local.serveHTTP = func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if r.URL.Path != "/custom" || err != nil || string(body) != payload {
+			t.Errorf("unexpected upload to %s with %d bytes, err %v", r.URL.Path, len(body), err)
+		}
+		w.WriteHeader(http.StatusOK)
+	}
+	s := newTestServer(local, newStubRouter(nil, ""))
+	s.cfg = config.Config{Models: map[string]config.ModelConfig{"m1": {}}, MaxRequestBodyMB: 1}
+	s.routes()
+	for _, chunked := range []bool{false, true} {
+		for path, want := range map[string]int{
+			"/upstream/m1/v1/chat/completions": http.StatusRequestEntityTooLarge,
+			"/upstream/m1/custom":              http.StatusOK,
+			"/upstream/missing/custom":         http.StatusNotFound,
+		} {
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(payload))
+			req.Header.Set("Content-Type", "application/json")
+			if chunked {
+				req.ContentLength = -1
+				req.TransferEncoding = []string{"chunked"}
+			}
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, req)
+			if w.Code != want {
+				t.Errorf("%s chunked=%t got %d, want %d", path, chunked, w.Code, want)
+			}
+		}
+	}
+}
+
+func TestServer_PassthroughCaptureSkipsOversizedUpload(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "/upstream/m1/v1/embeddings", strings.NewReader("0123456789"))
+	req.ContentLength = -1
+	body, err := bufferPassthroughBody(req, 5)
+	if err != nil || body != nil {
+		t.Fatalf("capture = %q, %v", body, err)
+	}
+	if err := readPassthroughBody(req, 5); err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(req.Body)
+	if err != nil || string(got) != "0123456789" {
+		t.Fatalf("forwarded %q, %v", got, err)
 	}
 }
 

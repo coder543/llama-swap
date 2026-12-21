@@ -24,15 +24,18 @@ import (
 
 // apiModel is one entry in the /api/events modelStatus payload.
 type apiModel struct {
-	Id            string         `json:"id"`
-	Name          string         `json:"name"`
-	Description   string         `json:"description"`
-	State         string         `json:"state"`
-	Unlisted      bool           `json:"unlisted"`
-	PeerID        string         `json:"peerID"`
-	Aliases       []string       `json:"aliases,omitempty"`
-	Capabilities  map[string]any `json:"capabilities,omitempty"`
-	ContextLength int            `json:"context_length,omitempty"`
+	Id             string         `json:"id"`
+	Name           string         `json:"name"`
+	Description    string         `json:"description"`
+	State          string         `json:"state"`
+	Unlisted       bool           `json:"unlisted"`
+	PeerID         string         `json:"peerID"`
+	Aliases        []string       `json:"aliases,omitempty"`
+	Capabilities   map[string]any `json:"capabilities,omitempty"`
+	ContextLength  int            `json:"context_length,omitempty"`
+	Memory         int            `json:"memory,omitempty"`
+	ReservationGiB float64        `json:"reservationGiB,omitempty"`
+	ResidentGiB    float64        `json:"residentGiB,omitempty"`
 	// ReadySince is when the model last became ready (RFC 3339). Only set
 	// while the model is ready.
 	ReadySince string `json:"readySince,omitempty"`
@@ -47,6 +50,10 @@ type apiModel struct {
 	// LoadingMessage is the loading step the upstream last reported. Only set
 	// while the model is starting.
 	LoadingMessage string `json:"loadingMessage,omitempty"`
+	// Durations rather than server timestamps let the UI handle clock skew
+	// and reconnect in the middle of an ongoing load.
+	LoadingElapsedMs int64 `json:"loadingElapsedMs,omitempty"`
+	EstimatedLoadMs  int64 `json:"estimatedLoadMs,omitempty"`
 	// Modalities mirrors the architecture block /v1/models reports, shaped to
 	// the UI's Model.modalities so the SSE feed and the OpenAI listing agree.
 	// Nil for peers and models without declared or discovered modalities.
@@ -126,6 +133,8 @@ func (s *Server) handleAPIActiveProfile(w http.ResponseWriter, r *http.Request) 
 // state (defaulting to "stopped"), followed by peer models.
 func (s *Server) modelStatus() []apiModel {
 	running := s.local.RunningStatus()
+	capacityEnabled := s.capacityTotal() > 0
+	_, reserved, resident := s.metalCapacity()
 
 	ids := make([]string, 0, len(s.cfg.Models))
 	for id := range s.cfg.Models {
@@ -140,6 +149,7 @@ func (s *Server) modelStatus() []apiModel {
 		var readySince string
 		var uptimeMs int64
 		var loading process.LoadingProgress
+		var loadingElapsedMs int64
 		if st, ok := running[id]; ok {
 			state = string(st.State)
 			if st.State == process.StateReady && !st.ReadySince.IsZero() {
@@ -150,12 +160,19 @@ func (s *Server) modelStatus() []apiModel {
 			if st.State == process.StateStarting && st.Loading != nil {
 				loading = *st.Loading
 			}
+			if st.State == process.StateStarting && !st.StartingSince.IsZero() {
+				loadingElapsedMs = max(1, time.Since(st.StartingSince).Milliseconds())
+			}
 		}
 		// Same resolution /v1/models uses, so the dashboard and the OpenAI
 		// listing never disagree about what a model can do. Bound by
 		// shutdownCtx rather than a request: modelStatus is also called from
 		// event callbacks that have no request of their own.
 		caps := s.resolveCapabilities(s.shutdownCtx, id, mc)
+		memory := 0
+		if capacityEnabled {
+			memory = mc.Memory
+		}
 		arch, capsMap, _, ctxLen := renderCapabilities(caps)
 		var modalities *apiModalities
 		if in, ok := arch["input_modalities"].([]string); ok {
@@ -168,19 +185,24 @@ func (s *Server) modelStatus() []apiModel {
 			modalities.Out = out
 		}
 		models = append(models, apiModel{
-			Id:              id,
-			Name:            mc.Name,
-			Description:     mc.Description,
-			State:           state,
-			Unlisted:        mc.Unlisted,
-			Aliases:         mc.Aliases,
-			Capabilities:    capsMap,
-			Modalities:      modalities,
-			ContextLength:   ctxLen,
-			ReadySince:      readySince,
-			UptimeMs:        uptimeMs,
-			LoadingProgress: loading.Progress,
-			LoadingMessage:  loading.Message,
+			Id:               id,
+			Name:             mc.Name,
+			Description:      mc.Description,
+			State:            state,
+			Unlisted:         mc.Unlisted,
+			Aliases:          mc.Aliases,
+			Capabilities:     capsMap,
+			Modalities:       modalities,
+			ContextLength:    ctxLen,
+			ReadySince:       readySince,
+			UptimeMs:         uptimeMs,
+			LoadingProgress:  loading.Progress,
+			LoadingMessage:   loading.Message,
+			Memory:           memory,
+			ReservationGiB:   reserved[id],
+			ResidentGiB:      resident[id],
+			LoadingElapsedMs: loadingElapsedMs,
+			EstimatedLoadMs:  s.startup.estimate(id),
 		})
 	}
 
@@ -249,6 +271,17 @@ func (s *Server) handleAPIActivity(w http.ResponseWriter, r *http.Request) {
 	s.metrics.overlayCaptureState(page.Data)
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(page)
+}
+
+// The table can populate its model filter without aggregating graph data.
+func (s *Server) handleAPIActivityModels(w http.ResponseWriter, r *http.Request) {
+	models, err := s.store.Activity().RecordedModels(r.Context())
+	if err != nil {
+		swaputil.SendResponse(w, r, http.StatusInternalServerError, "failed to get recorded models")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string][]store.RecordedActivityModel{"recorded_models": models})
 }
 
 // handleAPIActivityStats serves aggregate activity statistics and histograms.
@@ -596,6 +629,7 @@ const (
 	msgTypeUIConfig    messageType = "uiConfig"
 	msgTypeProfile     messageType = "profileChanged"
 	msgTypePause       messageType = "pauseChanged"
+	msgTypeCapacity    messageType = "capacity"
 )
 
 // sendDropReportInterval is how often an SSE handler reports messages that
@@ -703,6 +737,18 @@ func (s *Server) handleAPIEvents(w http.ResponseWriter, r *http.Request) {
 				send(messageEnvelope{Type: msgTypeModelStatus, Data: string(data)})
 			}
 		}
+		sendCapacity := func() {
+			payload := map[string]any{"total": s.capacityTotal()}
+			if n, weights, resident := s.metalCapacity(); weights != nil {
+				payload["reservations"] = weights
+				payload["resident"] = resident
+				payload["total"] = n
+				payload["dynamic"] = true
+			}
+			if data, err := json.Marshal(payload); err == nil {
+				send(messageEnvelope{Type: msgTypeCapacity, Data: string(data)})
+			}
+		}
 		sendActivity := func(id int) {
 			if j, err := json.Marshal(map[string]int{"id": id}); err == nil {
 				send(messageEnvelope{Type: msgTypeActivity, Data: string(j)})
@@ -751,8 +797,12 @@ func (s *Server) handleAPIEvents(w http.ResponseWriter, r *http.Request) {
 			event.On(func(e swaputil.ProcessStateChangeEvent) { sendModels() }),
 			event.On(func(e swaputil.ProcessLoadingEvent) { sendModels() }),
 			event.On(func(e swaputil.ModelCapabilitiesChangedEvent) { sendModels() }),
-			event.On(func(e swaputil.ConfigFileChangedEvent) { sendModels() }),
 			event.On(func(e swaputil.PeerCatalogChangedEvent) { sendModels() }),
+			event.On(func(e swaputil.CapacityChangedEvent) { sendCapacity() }),
+			event.On(func(e swaputil.ConfigFileChangedEvent) {
+				sendCapacity()
+				sendModels()
+			}),
 			event.On(func(e swaputil.ProfileChangedEvent) {
 				sendProfile()
 				sendModels()
@@ -763,6 +813,7 @@ func (s *Server) handleAPIEvents(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// initial payload
+		sendCapacity()
 		sendModels()
 		sendUIConfig()
 		sendProfile()

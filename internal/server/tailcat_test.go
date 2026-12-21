@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mostlygeek/llama-swap/internal/auth"
 	"github.com/mostlygeek/llama-swap/internal/config"
@@ -147,6 +148,39 @@ func TestServer_TailcatAllowlistUsesOriginalPublicID(t *testing.T) {
 	s.ServeTailcatHTTP(w, tailcatRequest(http.MethodPost, "/v1/chat/completions", `{"model":"real"}`))
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("real ID status = %d, want 404", w.Code)
+	}
+}
+
+func TestServer_TailcatUnauthenticatedUploadDoesNotBlockFIFO(t *testing.T) {
+	s := newTailcatPolicyServer(t, "\napiKeys: [secret]\n")
+	reader, writer := io.Pipe()
+	defer writer.Close()
+	defer reader.Close()
+	body := &notifyingBody{ReadCloser: reader, started: make(chan struct{})}
+	upload := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", body)
+	upload.Header.Set("Content-Type", "application/json")
+	denied := make(chan int, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		s.ServeTailcatHTTP(w, upload)
+		denied <- w.Code
+	}()
+	select {
+	case code := <-denied:
+		if code != http.StatusUnauthorized {
+			t.Fatalf("missing key status = %d", code)
+		}
+	case <-body.started:
+		t.Fatal("unauthenticated request started reading the upload")
+	case <-time.After(2 * time.Second):
+		t.Fatal("authentication did not complete")
+	}
+	local := chatRequest("real")
+	local.Header.Set("Authorization", "Bearer secret")
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, local)
+	if w.Code != http.StatusOK {
+		t.Fatalf("authenticated request status = %d", w.Code)
 	}
 }
 

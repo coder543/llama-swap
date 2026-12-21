@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/mostlygeek/llama-swap/internal/chain"
 	"github.com/mostlygeek/llama-swap/internal/swaputil"
 	"github.com/tidwall/gjson"
 )
@@ -139,18 +138,22 @@ func normalizeBodyContentType(r *http.Request, kind bodyKind) *requestBodyError 
 	return badBody("no model id could be identified: Content-Type is %s and the body is neither a JSON object nor a form with a \"model\" field; send JSON with Content-Type: application/json", shownType)
 }
 
-// createContentTypeMiddleware returns middleware that tolerates a missing or
-// wrong Content-Type on model-dispatched POST requests and caps the body size at
-// maxBytes. A JSON body sent with another type is relabelled application/json;
-// unusable bodies are rejected with an error that names the expected format.
-func createContentTypeMiddleware(maxBytes int64) chain.Middleware {
-	return func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if bodyErr := prepareModelBody(w, r, maxBytes); bodyErr != nil {
-				swaputil.SendResponse(w, r, bodyErr.status, bodyErr.message)
+// prepareModelRequest caps and normalizes model requests. Tailcat clients
+// see an unknown model for malformed requests, except for the size limit.
+func (s *Server) prepareModelRequest(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tailcat := isTailcatRequest(r.Context()) && r.Method == http.MethodPost
+		if bodyErr := prepareModelBody(w, r, s.cfg.MaxRequestBodyBytes()); bodyErr != nil {
+			if tailcat && bodyErr.status != http.StatusRequestEntityTooLarge {
+				http.NotFound(w, r)
 				return
 			}
-			next.ServeHTTP(w, r)
-		})
-	}
+			swaputil.SendResponse(w, r, bodyErr.status, bodyErr.message)
+			return
+		}
+		if tailcat && !s.checkTailcatModel(w, r) {
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }

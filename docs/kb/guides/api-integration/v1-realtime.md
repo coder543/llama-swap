@@ -119,7 +119,7 @@ the model by hand does not wait: it stops the model and ends the session.
 
 The session also holds one slot of `models.*.concurrencyLimit` and of
 `globalConcurrencyLimit` until it closes, idle or not. With a small global
-limit, a few open sessions can turn other requests away with HTTP 429.
+limit, open sessions can keep other requests queued until a session closes.
 
 Do not set `compat.ignoreWebsockets` on a realtime model: the websocket could
 then not start a stopped model, and the model could be swapped out mid-call.

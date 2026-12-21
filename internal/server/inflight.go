@@ -373,7 +373,12 @@ func (w *inflightResponseWriter) Flush() {
 
 func (w *inflightResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	if hijacker, ok := w.ResponseWriter.(http.Hijacker); ok {
-		return hijacker.Hijack()
+		conn, rw, err := hijacker.Hijack()
+		if err == nil {
+			// A cancelled upgrade no longer has an HTTP response to write.
+			w.wroteHeader = true
+		}
+		return conn, rw, err
 	}
 	return nil, nil, fmt.Errorf("underlying ResponseWriter does not support hijacking")
 }
@@ -433,7 +438,13 @@ func CreateUpstreamInflightMiddleware(t *inflightTracker, cfg config.Config) cha
 			r = r.WithContext(ctx)
 			tracked := r.Clone(ctx)
 			tracked.URL.Path = remainingPath
-			id := t.Add(tracked, cancel)
+			id := t.Add(tracked, func() {
+				// Filters and captures may still be waiting for a body read.
+				// Cancel first so the waiter cannot dispatch after that read.
+				// Releasing an already admitted request's turn is a no-op.
+				cancel()
+				swaputil.ReleaseRequestTurn(ctx)
+			})
 			defer t.Remove(id)
 
 			next.ServeHTTP(&inflightResponseWriter{ResponseWriter: w, tracker: t, id: id}, r)
