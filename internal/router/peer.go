@@ -311,6 +311,12 @@ func (r *Peer) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 
 	pp, peerModelID, found := r.route(data.ModelID)
+	// A catalog refresh can change the owner of a short name, or turn
+	// yesterday's qualified name into another peer's literal model name.
+	if grant := data.GrantedPeer; found && grant != nil &&
+		(grant.PeerID != pp.peerID || grant.ModelID != peerModelID) {
+		found = false
+	}
 	if !found {
 		r.logger.Warnf("peer model not found: %s", data.ModelID)
 		swaputil.SendError(w, req, ErrNoPeerModelFound)

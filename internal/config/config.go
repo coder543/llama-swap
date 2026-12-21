@@ -210,6 +210,7 @@ func (c *ProfileConfig) UnmarshalYAML(value *yaml.Node) error {
 }
 
 type Config struct {
+	GGUFDiscovery      *GGUFDiscovery    `yaml:"ggufDiscovery,omitempty"`
 	Tailcat            *TailcatConfig    `yaml:"tailcat"`
 	HealthCheckTimeout int               `yaml:"healthCheckTimeout"`
 	LogRequests        bool              `yaml:"logRequests"`
@@ -333,7 +334,7 @@ type SchedulerSettings struct {
 }
 
 type FifoConfig struct {
-	Priority map[string]int `yaml:"priority"` // model ID -> priority, default 0
+	Priority map[string]int `yaml:"priority"` // legacy settings validated for compatibility, ignored by FIFO
 }
 
 type RouterConfig struct {

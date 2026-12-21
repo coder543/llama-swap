@@ -30,6 +30,8 @@ type ReqContextData struct {
 	ModelID          string
 	Streaming        bool
 	SendLoadingState bool
+	NoAutoload       bool               // A queued metadata request must never restart an evicted model.
+	GrantedPeer      *config.PeerTarget // Exact peer and model authorized before dispatch.
 	// Metadata is a request-scoped key/value bag that handlers may mutate
 	// while processing. The metrics middleware copies it into ActivityLogEntry.
 	Metadata map[string]string
@@ -38,14 +40,16 @@ type ReqContextData struct {
 const MaxMultiPartSize = 32 << 20
 
 var (
-	ReqContextKey        = &contextkey{"context"}
-	ErrNoModelInContext  = fmt.Errorf("no model in request context")
-	ErrNoRouterFound     = fmt.Errorf("no router found for model")
-	ErrNoPeerModelFound  = fmt.Errorf("peer model not found")
-	ErrNoLocalModelFound = fmt.Errorf("local model not found")
-	ErrInferencePaused   = fmt.Errorf("all inference is paused")
-	ErrModelPaused       = fmt.Errorf("model inference is paused")
-	ErrLocksUnreadable   = fmt.Errorf("inference locks could not be read")
+	ErrAutoloadDisabled   = errors.New("model is no longer loaded and autoload is disabled")
+	ErrInsufficientMemory = errors.New("insufficient model memory")
+	ReqContextKey         = &contextkey{"context"}
+	ErrNoModelInContext   = fmt.Errorf("no model in request context")
+	ErrNoRouterFound      = fmt.Errorf("no router found for model")
+	ErrNoPeerModelFound   = fmt.Errorf("peer model not found")
+	ErrNoLocalModelFound  = fmt.Errorf("local model not found")
+	ErrInferencePaused    = fmt.Errorf("all inference is paused")
+	ErrModelPaused        = fmt.Errorf("model inference is paused")
+	ErrLocksUnreadable    = fmt.Errorf("inference locks could not be read")
 )
 
 // IsWebSocketUpgrade reports whether r contains a valid websocket protocol
@@ -192,6 +196,10 @@ func SendError(w http.ResponseWriter, r *http.Request, err error) {
 		SendResponse(w, r, http.StatusNotFound, "no peer found for requested model")
 	case errors.Is(err, ErrNoLocalModelFound):
 		SendResponse(w, r, http.StatusNotFound, "no local server found for requested model")
+	case errors.Is(err, ErrAutoloadDisabled):
+		SendResponse(w, r, http.StatusConflict, err.Error())
+	case errors.Is(err, ErrInsufficientMemory):
+		SendResponse(w, r, http.StatusServiceUnavailable, err.Error())
 	case errors.Is(err, ErrNoRouterFound):
 		SendResponse(w, r, http.StatusNotFound, "no router for requested model")
 	case errors.Is(err, ErrInferencePaused):
@@ -501,7 +509,7 @@ func FindModelInPath(cfg config.Config, path string) (searchName, realName, rema
 func EscapedPathSuffix(escapedPath, decodedPrefix string) string {
 	rawIndex, prefixIndex := 0, 0
 	for rawIndex < len(escapedPath) && prefixIndex < len(decodedPrefix) {
-		end := rawIndex + 1
+		var end int
 		if escapedPath[rawIndex] == '%' {
 			end = rawIndex + 3
 		} else {

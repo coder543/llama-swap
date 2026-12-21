@@ -63,6 +63,12 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 		config.Models[modelID] = modelConfig
 	}
 
+	if d := config.GGUFDiscovery; d != nil {
+		if err := d.addModels(&config, macroConfig.nextPort); err != nil {
+			return Config{}, fmt.Errorf("ggufDiscovery: %w", err)
+		}
+	}
+
 	if config.HealthCheckTimeout < 15 {
 		config.HealthCheckTimeout = 15
 	}
@@ -355,6 +361,9 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 		return Config{}, err
 	}
 	config.peerModels = newPeerModels(config)
+	if _, exists := config.Models[LlamaChatProcessID]; config.Upstream.LlamaChat != nil && exists {
+		return Config{}, fmt.Errorf("model name %q is reserved by upstream.llamaChat", LlamaChatProcessID)
+	}
 
 	if err := validateSelectors(config); err != nil {
 		return Config{}, err

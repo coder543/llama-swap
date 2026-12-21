@@ -2,6 +2,8 @@ package config
 
 import (
 	"fmt"
+	"net"
+	"net/url"
 	"regexp"
 
 	"gopkg.in/yaml.v3"
@@ -12,6 +14,8 @@ import (
 // It matches common static-asset suffixes so requests for .js/.css/.png/etc.
 // files do not trigger a model swap.
 const DefaultUpstreamIgnorePathsPattern = `.*\.(js|json|css|png|gif|jpg|jpeg|ico|txt)$`
+
+const LlamaChatProcessID = "@llama-chat"
 
 // DefaultUpstreamIgnorePaths returns the default compiled ignore paths used
 // when upstream.ignorePaths is not specified in the config. The returned slice
@@ -27,12 +31,19 @@ type UpstreamConfig struct {
 	// expressions will be ignored and not trigger a swap. When the config
 	// does not specify any patterns, DefaultUpstreamIgnorePaths is applied.
 	IgnorePaths []*regexp.Regexp `yaml:"-"`
+	LlamaChat   *LlamaChatConfig `yaml:"llamaChat,omitempty"`
+}
+
+type LlamaChatConfig struct {
+	Cmd   string `yaml:"cmd"`
+	Proxy string `yaml:"proxy"`
 }
 
 // rawUpstreamConfig is the intermediate form used to unmarshal the YAML into
 // plain strings, which are then compiled into *regexp.Regexp.
 type rawUpstreamConfig struct {
-	IgnorePaths []string `yaml:"ignorePaths"`
+	IgnorePaths []string         `yaml:"ignorePaths"`
+	LlamaChat   *LlamaChatConfig `yaml:"llamaChat"`
 }
 
 // UnmarshalYAML compiles each ignorePaths entry into a *regexp.Regexp. If any
@@ -51,5 +62,16 @@ func (u *UpstreamConfig) UnmarshalYAML(value *yaml.Node) error {
 		patterns = append(patterns, re)
 	}
 	u.IgnorePaths = patterns
+	if raw.LlamaChat != nil {
+		if _, err := SanitizeCommand(raw.LlamaChat.Cmd); err != nil {
+			return fmt.Errorf("upstream.llamaChat.cmd: %w", err)
+		}
+		proxy, err := url.Parse(raw.LlamaChat.Proxy)
+		if err != nil || proxy.Scheme != "http" || !net.ParseIP(proxy.Hostname()).IsLoopback() ||
+			proxy.Port() == "" || proxy.User != nil || proxy.Path != "" || proxy.RawQuery != "" || proxy.Fragment != "" {
+			return fmt.Errorf("upstream.llamaChat.proxy must be an HTTP loopback URL with a port")
+		}
+	}
+	u.LlamaChat = raw.LlamaChat
 	return nil
 }

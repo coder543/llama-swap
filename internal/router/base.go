@@ -38,6 +38,7 @@ type baseRouter struct {
 	processes map[string]process.Process
 	logger    *logmon.Monitor
 	schedule  scheduler.Scheduler
+	metal     *metalCapacity
 
 	// shutdownCtx governs the request machinery: cancelling it tells grant()
 	// and ServeHTTP to stop granting and reject callers. It is deliberately
@@ -217,6 +218,16 @@ func (b *baseRouter) StartSwap(modelID string, generation uint64, evict []string
 	return func() {
 		cancel()
 		<-done
+		// Both completion and cancellation join the swap here, before
+		// the scheduler admits the next model. Cancelled swaps never
+		// send SwapDone, but still own their Metal reservation.
+		if m := b.metal; m != nil {
+			m.mu.Lock()
+			if m.loading == modelID {
+				m.loading = ""
+			}
+			m.mu.Unlock()
+		}
 	}
 }
 
@@ -258,11 +269,8 @@ func (b *baseRouter) StopProcesses(timeout time.Duration, ids []string) {
 }
 
 // trackedServe is the wrapper that closes the loop on in-flight tracking.
-// It runs p.ServeHTTP normally; the only added behaviour is a deferred
-// send on serveDoneCh after the handler returns. That send is what tells
-// the run loop "this model now has one fewer request in flight — go look
-// at the queue again, you may be able to start a swap you previously had
-// to defer."
+// The serveDoneCh notification lets the scheduler admit queued requests or
+// evict the model. Metrics can briefly defer it while using its tokenizer.
 //
 // The select on shutdownCtx.Done() is a release valve: if the router is
 // already shutting down, nobody is reading serveDoneCh, so we drop the
@@ -271,10 +279,12 @@ func (b *baseRouter) trackedServe(modelID string, p process.Process) http.Handle
 	return func(w http.ResponseWriter, r *http.Request) {
 		setLocalHint(r, p)
 		defer func() {
-			select {
-			case b.serveDoneCh <- scheduler.ServeDoneEvent{ModelID: modelID}:
-			case <-b.shutdownCtx.Done():
-			}
+			swaputil.ReleaseModelAfterResponse(r.Context(), func() {
+				select {
+				case b.serveDoneCh <- scheduler.ServeDoneEvent{ModelID: modelID}:
+				case <-b.shutdownCtx.Done():
+				}
+			})
 		}()
 		p.ServeHTTP(w, r)
 	}
@@ -316,6 +326,9 @@ func (b *baseRouter) doSwap(ctx context.Context, modelID string, generation uint
 	// the same decision inside the process, where the state is owned.
 	target := b.processes[modelID]
 	err := target.EnsureReady(ctx, timeout)
+	if b.metal != nil {
+		b.metal.finish(modelID, err == nil)
+	}
 	if err != nil && ctx.Err() == nil {
 		// Cancellation during unload or shutdown is expected.
 		b.logger.Warnf("%s: starting %s failed: %v", b.name, modelID, err)
@@ -569,6 +582,7 @@ func (b *baseRouter) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	// immediately after this readiness check; dropping that websocket is the
 	// intended tradeoff of opting out of lifecycle tracking.
 	if swaputil.ShouldIgnoreWebsocket(req, b.config) {
+		swaputil.ReleaseRequestTurn(req.Context())
 		p, ok := b.processes[data.ModelID]
 		if !ok {
 			swaputil.SendError(w, req, scheduler.ErrModelNotFound)
@@ -584,9 +598,16 @@ func (b *baseRouter) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	if !data.NoAutoload && b.metal != nil && b.processes[data.ModelID] != nil && b.processes[data.ModelID].State() != process.StateReady {
+		if err := b.metal.profile(req.Context(), b.shutdownCtx, data.ModelID); err != nil {
+			swaputil.SendError(w, req, err)
+			return
+		}
+	}
 	hr := scheduler.HandlerReq{
-		Model: data.ModelID,
-		Ctx:   req.Context(),
+		Model:      data.ModelID,
+		NoAutoload: data.NoAutoload,
+		Ctx:        req.Context(),
 		// Unbuffered: a successful send on Respond proves the waiter is
 		// alive and consuming. grant() relies on this to avoid handing a
 		// handleFunc to a cancelled waiter and leaking the inFlight count.
@@ -597,6 +618,7 @@ func (b *baseRouter) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 
 	select {
 	case b.handlerCh <- hr:
+		swaputil.ReleaseRequestTurn(req.Context())
 	case <-req.Context().Done():
 		return
 	case <-b.shutdownCtx.Done():

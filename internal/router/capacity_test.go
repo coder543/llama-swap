@@ -118,7 +118,7 @@ func TestCapacity_DecisionCache(t *testing.T) {
 func TestCapacity_UnloadAndRestart(t *testing.T) {
 	a, b, c := newFakeProcess("a"), newFakeProcess("b"), newFakeProcess("c")
 	a.autoReady, b.autoReady, c.autoReady = true, true, true
-	r := newTestBase(t, map[string]process.Process{"a": a, "b": b, "c": c}, newCapacityPlanner(10, map[string]int64{"a": 4, "b": 6, "c": 6}, map[string]int64{"a": 100}))
+	r := newTestBase(t, map[string]process.Process{"a": a, "b": b, "c": c}, poolPlanner{newCapacityPlanner(10, map[string]int64{"a": 4, "b": 6, "c": 6}, map[string]int64{"a": 100})})
 	for _, id := range []string{"a", "b", "a", "c"} {
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, newRequest(id))
@@ -163,7 +163,7 @@ func TestCapacity_PendingStartsAndBusyEviction(t *testing.T) {
 	a, b, c := newFakeProcess("a"), newFakeProcess("b"), newFakeProcess("c")
 	a.serveBlock = make(chan struct{})
 	c.autoReady = true
-	r := newTestBase(t, map[string]process.Process{"a": a, "b": b, "c": c}, newCapacityPlanner(10, map[string]int64{"a": 5, "b": 3, "c": 7}, nil))
+	r := newTestBase(t, map[string]process.Process{"a": a, "b": b, "c": c}, poolPlanner{newCapacityPlanner(10, map[string]int64{"a": 5, "b": 3, "c": 7}, nil)})
 	var release sync.Once
 	t.Cleanup(func() { release.Do(func() { close(a.serveBlock) }) })
 	request := func(id string) <-chan int {
@@ -209,7 +209,7 @@ func TestCapacity_PrefersIdleEviction(t *testing.T) {
 	c.autoReady = true
 	a.serveBlock = make(chan struct{})
 	planner := newCapacityPlanner(10, map[string]int64{"a": 4, "b": 4, "c": 4}, map[string]int64{"b": 10})
-	r := newTestBase(t, map[string]process.Process{"a": a, "b": b, "c": c}, planner)
+	r := newTestBase(t, map[string]process.Process{"a": a, "b": b, "c": c}, poolPlanner{planner})
 	defer close(a.serveBlock)
 
 	go r.ServeHTTP(httptest.NewRecorder(), newRequest("a"))
@@ -381,7 +381,7 @@ func TestCapacity_Evictions(t *testing.T) {
 	a.markReady()
 	planner := newCapacityPlanner(10, map[string]int64{"a": 6, "b": 4, "c": 8}, map[string]int64{"a": 3})
 	conf := config.Config{HealthCheckTimeout: 5, Models: planner.models}
-	r := newTestBaseWithConfig(t, conf, map[string]process.Process{"a": a, "b": b, "c": c}, planner)
+	r := newTestBaseWithConfig(t, conf, map[string]process.Process{"a": a, "b": b, "c": c}, poolPlanner{planner})
 
 	got, err := r.Evictions(t.Context(), "a", "b", "c", "missing")
 	require.NoError(t, err)
@@ -405,7 +405,7 @@ func TestCapacity_EvictionsJoinInFlightSwap(t *testing.T) {
 	a.stopBlock = make(chan struct{})
 	planner := newCapacityPlanner(10, map[string]int64{"a": 10, "b": 10}, map[string]int64{"a": 5})
 	conf := config.Config{HealthCheckTimeout: 5, Models: planner.models}
-	r := newTestBaseWithConfig(t, conf, map[string]process.Process{"a": a, "b": b}, planner)
+	r := newTestBaseWithConfig(t, conf, map[string]process.Process{"a": a, "b": b}, poolPlanner{planner})
 	// Registered after the router so it runs before the router's Shutdown
 	// cleanup, which would otherwise wait on the held stop.
 	var release sync.Once
@@ -428,7 +428,7 @@ func TestCapacity_EvictionsHonorsContext(t *testing.T) {
 	a.stopBlock = make(chan struct{})
 	planner := newCapacityPlanner(10, map[string]int64{"a": 4}, nil)
 	conf := config.Config{HealthCheckTimeout: 5, Models: planner.models}
-	r := newTestBaseWithConfig(t, conf, map[string]process.Process{"a": a}, planner)
+	r := newTestBaseWithConfig(t, conf, map[string]process.Process{"a": a}, poolPlanner{planner})
 	var release sync.Once
 	t.Cleanup(func() { release.Do(func() { close(a.stopBlock) }) })
 

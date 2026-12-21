@@ -25,7 +25,7 @@ pieces:
 | ------------------- | ------------------------------ | ------------------------------- |
 | Process machinery   | `baseRouter`                   | `internal/router/base.go`       |
 | Scheduling strategy | `scheduler.Scheduler` (`FIFO`) | `internal/router/scheduler/`    |
-| Eviction policy     | `scheduler.Swapper`            | `groupSwapper`, `matrixSwapper` |
+| Eviction policy     | `scheduler.Swapper`            | `group.go`, `matrix.go`, `capacity.go`, `capacity_solver.go` |
 
 `baseRouter` keeps the channels, run loop, process lifecycle, and shutdown
 teardown, and exposes the side-effects a scheduler needs through the
@@ -36,8 +36,11 @@ to evict", and knows nothing about queues, channels, or processes.
 
 Because the seams are interfaces, you can replace the scheduling strategy
 without touching process management, or write a new eviction policy without
-touching either. `FIFO` is the first and currently only `Scheduler`;
-`groupSwapper` and `matrixSwapper` are the two `Swapper`s.
+touching either. `FIFO` is the only `Scheduler`. Group and matrix rules use
+`groupSwapper` and `matrixSwapper`. Matrix memory budgets use `memorySwapper`
+with static reservations or live Metal estimates. The multi-pool capacity
+router uses `poolPlanner` to pass the running set and in-flight counts to
+`capacitySwapper`.
 
 ## Key concepts
 
@@ -190,18 +193,19 @@ the run-loop goroutine, so no internal locking is needed.
 
 ```go
 type Swapper interface {
-    EvictionFor(target string, running []string, inFlight map[string]int) []string
-    OnSwapStart(target string, running []string, inFlight map[string]int)
+    EvictionFor(target string, state PlanningState) EvictionDecision
+    OnSwapStart(target string, state PlanningState)
 }
 ```
 
 The eviction policy. `EvictionFor` is a **pure decision** — given the target and
-the complete `running` set, return the running model IDs that must stop. It must
-not log or mutate anything, and it does **not** inspect process state itself:
-the scheduler hands it `running` already assembled (every non-stopped process,
-unioned with the targets of in-flight swaps already committed but not yet
-visible in process state). That keeps the swapper a pure function of its inputs,
-with no reference to processes.
+a scheduler-owned snapshot, return the running model IDs that must stop. The
+snapshot contains the complete running set, models protected by requests or
+active swaps, and grant-time recency for LRU policies. `Blocked` distinguishes a
+target that fits without eviction from one that cannot fit until a protected
+model becomes evictable. The swapper must not log or mutate anything, and it
+does **not** inspect process state itself. That keeps it a pure function of its
+inputs, with no reference to processes.
 
 The scheduler also supplies read-only in-flight request counts for each model.
 Matrix and capacity use those counts to prefer evictions that preserve busy
@@ -260,7 +264,9 @@ This closure is the single point where the three pieces meet: it binds a
 specific `Swapper` (`swapper`) and a specific `Scheduler` (`FIFO`) to the
 `baseRouter`'s `Effects` (`eff`).
 
-**The swapper is a separate type from the concrete router.** There are currently two router implementations router.Group and router.Matrix. Each of these has a custom swapper that implements scheduler.Swapper for custom eviction logic. This decoupling of responsibilities makes it easy to implement custom swapping strategies.
+**The swapper is a separate type from the concrete router.** Each of
+`router.Group`, `router.Matrix` and `router.Capacity` supplies an eviction
+policy through `scheduler.Swapper`.
 
 ### The events
 
@@ -356,18 +362,21 @@ A `Swapper` is a pure decision function plus a logging hook — the easiest of t
    }
    ```
 
-2. **Implement `EvictionFor(target, running, inFlight)`** as a _pure_ decision:
-   - `running` is the complete live set, already assembled for you: every
+2. **Implement `EvictionFor(target, state)`** as a _pure_ decision:
+   - `state.Running` is the complete live set, already assembled for you: every
      non-stopped process unioned with the targets of in-flight swaps the
      scheduler has committed to. You don't filter process state or fold in
      in-flight targets yourself, that's the scheduler's job. Just decide against the slice you're handed.
-   - Return the list of model IDs in `running` that must stop for `target` to
-     run. Return `nil`/empty when nothing needs evicting.
+   - `state.Protected` identifies models a policy must not select when it can
+     make room another way. Return `Blocked: true` when no currently legal
+     eviction set can make enough room.
+   - Return the model IDs that must stop for `target` to run. Return an empty
+     `Evict` when nothing needs evicting.
    - Do **not** mutate state here.
    - Do **not** log here. It can be called multiple times per request. Since it is pure function have tests verify the expected behaviour.
 
-3. **Implement `OnSwapStart(target, running, inFlight)`** — called once when a swap
-   actually begins, with the same `running` set `EvictionFor` saw. This is the
+3. **Implement `OnSwapStart(target, state)`** — called once when a swap
+   actually begins, with the same planning state `EvictionFor` saw. This is the
    right place to log: one call equals one real swap. `matrixSwapper` re-solves
    and logs the chosen set and cost here; `groupSwapper` logs nothing.
 
@@ -391,7 +400,15 @@ The rules you must honour:
 
 - **Respect the `GrantServe` boolean.** Only count a request as in-flight when `GrantServe` returns true (see the in-flight contract above). A false return means the caller is gone; no `ServeDoneEvent` will ever arrive, so incrementing on false permanently strands the counter.
 
-- **Account for in-flight swaps in your running set.** When you call `Swapper.EvictionFor`, the running set you pass must include not just live processes (`Effects.RunningModels`) but also the targets of swaps you've already started that aren't yet visible in process state — otherwise the swapper contradicts decisions already in motion.
+- **Record recency at a successful grant.** Increment the monotonic grant
+  sequence only when `GrantServe` returns true. Recording on request completion
+  makes a long-running request appear stale; recording before a successful
+  grant lets cancelled waiters distort LRU decisions.
+
+- **Account for in-flight swaps in planning state.** `PlanningState.Running`
+  must include not just live processes (`Effects.RunningModels`) but also the
+  targets of swaps already started but not yet visible in process state. Those
+  active targets also belong in `PlanningState.Protected`.
 
 What each method must do:
 

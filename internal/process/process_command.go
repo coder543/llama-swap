@@ -118,6 +118,8 @@ type ProcessCommand struct {
 	// process. Defaults to cmdWaitDelay; tests override it to keep the
 	// pipe-close backstop from dominating their runtime.
 	waitDelay time.Duration
+	// PrepareCommand is set by the router before the first start.
+	PrepareCommand func(context.Context, []string) ([]string, error)
 
 	startCh     chan startReq
 	stopCh      chan stopReq
@@ -191,6 +193,13 @@ func (p *ProcessCommand) run() {
 		old := state
 		state = s
 		next := &Status{State: s}
+		previous := p.status.Load()
+		if s == StateStarting {
+			next.StartingSince = time.Now()
+			if old == StateStarting {
+				next.StartingSince = previous.StartingSince
+			}
+		}
 		if s == StateReady {
 			if old == StateReady {
 				next.ReadySince = p.status.Load().ReadySince
@@ -200,10 +209,15 @@ func (p *ProcessCommand) run() {
 		}
 		p.status.Store(next)
 		if old != s {
+			var startupDuration time.Duration
+			if old == StateStarting && s == StateReady && !previous.StartingSince.IsZero() {
+				startupDuration = next.ReadySince.Sub(previous.StartingSince)
+			}
 			event.Emit(swaputil.ProcessStateChangeEvent{
-				ProcessName: p.id,
-				OldState:    string(old),
-				NewState:    string(s),
+				ProcessName:     p.id,
+				OldState:        string(old),
+				NewState:        string(s),
+				StartupDuration: startupDuration,
 			})
 		}
 	}
@@ -476,6 +490,12 @@ func (p *ProcessCommand) doStart(startCtx context.Context, healthCheckTimeout ti
 		return startResult{err: fmt.Errorf("unable to get sanitized command: %w", err)}
 	}
 
+	if p.PrepareCommand != nil {
+		args, err = p.PrepareCommand(startCtx, args)
+		if err != nil {
+			return startResult{err: err}
+		}
+	}
 	proxyURL, err := url.Parse(p.config.Proxy)
 	if err != nil {
 		return startResult{err: fmt.Errorf("invalid proxy URL %q: %w", p.config.Proxy, err)}
@@ -496,13 +516,6 @@ func (p *ProcessCommand) doStart(startCtx context.Context, healthCheckTimeout ti
 		MaxIdleConnsPerHost:   10,
 		IdleConnTimeout:       time.Duration(p.config.Timeouts.IdleConn) * time.Second,
 		DisableKeepAlives:     p.config.DisableKeepAlives,
-	}
-	if p.config.DisablePassthroughAuth {
-		director := reverseProxy.Director
-		reverseProxy.Director = func(r *http.Request) {
-			director(r)
-			swaputil.StripAuthHeaders(r.Header)
-		}
 	}
 	reverseProxy.ErrorHandler = newProxyErrorHandler(p.id, p.proxyLogger)
 	reverseProxy.ModifyResponse = func(resp *http.Response) error {
@@ -530,6 +543,12 @@ func (p *ProcessCommand) doStart(startCtx context.Context, healthCheckTimeout ti
 				}
 			}
 		}()
+		if p.config.DisablePassthroughAuth {
+			// Strip credentials only on the outbound copy. Keep the
+			// single-host proxy's path, Host and forwarding behavior.
+			r = r.Clone(r.Context())
+			swaputil.StripAuthHeaders(r.Header)
+		}
 		reverseProxy.ServeHTTP(w, r)
 	})
 
@@ -929,6 +948,18 @@ func (p *ProcessCommand) detectUpstream(ctx context.Context, retry bool) {
 	})
 }
 
+type upstreamHandlerKey struct{}
+
+type upstreamHandler struct {
+	modelID string
+	serve   func(http.ResponseWriter, *http.Request, http.Handler)
+}
+
+// WithUpstreamHandler substitutes a handler after the named model is admitted.
+func WithUpstreamHandler(ctx context.Context, modelID string, serve func(http.ResponseWriter, *http.Request, http.Handler)) context.Context {
+	return context.WithValue(ctx, upstreamHandlerKey{}, upstreamHandler{modelID, serve})
+}
+
 func (p *ProcessCommand) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	fn := p.handler.Load()
 	if fn == nil {
@@ -941,8 +972,14 @@ func (p *ProcessCommand) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	p.inflight.Add(1)
 	defer func() {
-		p.lastUse.Store(time.Now().UnixNano())
-		p.inflight.Add(-1)
+		swaputil.ReleaseModelAfterResponse(r.Context(), func() {
+			p.lastUse.Store(time.Now().UnixNano())
+			p.inflight.Add(-1)
+		})
 	}()
+	if override, ok := r.Context().Value(upstreamHandlerKey{}).(upstreamHandler); ok && override.modelID == p.id {
+		override.serve(w, r, *fn)
+		return
+	}
 	(*fn)(w, r)
 }

@@ -4,9 +4,7 @@
     "title": "llama-swap configuration",
     "description": "Configuration file for llama-swap",
     "type": "object",
-    "required": [
-        "models"
-    ],
+    "anyOf": [{ "required": ["models"] }, { "required": ["ggufDiscovery"] }],
     "definitions": {
         "addedGrants": {
             "type": "array",
@@ -140,21 +138,40 @@
         },
         "matrixConfig": {
             "type": "object",
-            "description": "Solver-based alternative to groups. Declares valid combinations of concurrent models. The solver minimizes eviction cost when swapping. A config must use either groups or matrix, not both.",
-            "required": [
-                "vars",
-                "sets"
-            ],
+            "description": "Alternative to groups for running concurrent models. Use capacity mode with capacity plus per-model memory, or set mode with named expressions. A config must use either groups or matrix, not both.",
             "properties": {
+                "dynamicMemory": {
+                    "type": "boolean",
+                    "description": "Use live Apple Silicon host and Metal memory budgets."
+                },
+                "systemReserveMiB": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Host headroom to leave in dynamic mode, default 1024 MiB."
+                },
+                "capacity": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Total memory reservation budget available to concurrent models, displayed as GB in the UI. Must match the units of models.*.memory; the planner itself is unitless."
+                },
+                "strategy": {
+                    "type": "string",
+                    "enum": [
+                        "cost",
+                        "lru"
+                    ],
+                    "default": "cost",
+                    "description": "Capacity-mode eviction strategy. cost minimizes evictCost (defaulting to memory); lru evicts least-recently-used models until the request fits."
+                },
                 "vars": {
                     "type": "object",
-                    "description": "Short names for models. Keys must be alphanumeric, 1-8 characters. All sets and evict_costs must use these IDs.",
+                    "description": "Optional short names for models in set expressions. Keys may contain alphanumeric, '-' or '.' characters and be 1-32 characters long.",
                     "minProperties": 1,
                     "additionalProperties": {
                         "type": "string"
                     },
                     "propertyNames": {
-                        "pattern": "^[a-zA-Z0-9]{1,8}$"
+                        "pattern": "^[a-zA-Z0-9.-]{1,32}$"
                     }
                 },
                 "evict_costs": {
@@ -174,10 +191,105 @@
                     }
                 }
             },
-            "additionalProperties": false
+            "additionalProperties": false,
+            "oneOf": [
+                {
+                    "required": [
+                        "capacity"
+                    ],
+                    "not": {
+                        "anyOf": [
+                            {
+                                "required": [
+                                    "vars"
+                                ]
+                            },
+                            {
+                                "required": [
+                                    "sets"
+                                ]
+                            },
+                            {
+                                "required": [
+                                    "evict_costs"
+                                ]
+                            }
+                        ]
+                    }
+                },
+                {
+                    "required": [
+                        "sets"
+                    ],
+                    "not": {
+                        "anyOf": [
+                            {
+                                "required": [
+                                    "capacity"
+                                ]
+                            },
+                            {
+                                "required": [
+                                    "strategy"
+                                ]
+                            }
+                        ]
+                    }
+                }
+            ],
+            "allOf": [
+                {
+                    "if": {
+                        "required": [
+                            "systemReserveMiB"
+                        ]
+                    },
+                    "then": {
+                        "required": [
+                            "dynamicMemory"
+                        ],
+                        "properties": {
+                            "dynamicMemory": {
+                                "const": true
+                            }
+                        }
+                    }
+                },
+                {
+                    "if": {
+                        "required": [
+                            "dynamicMemory"
+                        ],
+                        "properties": {
+                            "dynamicMemory": {
+                                "const": true
+                            }
+                        }
+                    },
+                    "then": {
+                        "required": [
+                            "capacity"
+                        ]
+                    }
+                }
+            ]
         }
     },
     "properties": {
+        "ggufDiscovery": {
+            "type": "object",
+            "description": "Discover local GGUF language models from Hugging Face snapshots on startup and configuration reload.",
+            "required": ["cacheDir", "server"],
+            "additionalProperties": false,
+            "properties": {
+                "cacheDir": { "type": "string", "minLength": 1 },
+                "server": { "type": "string", "minLength": 1 },
+                "args": { "type": "array", "items": { "type": "string" } },
+                "presets": { "type": "array", "items": { "type": "string" } },
+                "exclude": { "type": "array", "items": { "type": "string" } },
+                "memory": { "type": "integer", "minimum": 0 }
+            }
+        },
         "healthCheckTimeout": {
             "type": "integer",
             "minimum": 15,
@@ -200,13 +312,13 @@
             "type": "integer",
             "minimum": 0,
             "default": 0,
-            "description": "Caps the number of inference requests served at once across all models combined, using a single shared semaphore rather than a per-model limit. 0 means no limit. Requests exceeding the limit receive an HTTP 429 Too Many Requests response immediately rather than being queued."
+            "description": "Caps inference requests across all models with a shared semaphore. 0 means no limit. Requests wait for an available slot."
         },
         "maxRequestBodyMB": {
             "type": "integer",
             "minimum": 1,
             "default": 250,
-            "description": "Maximum size in megabytes of a request body sent to a model endpoint (chat, completions, embeddings, audio, images, etc.). Larger requests receive an HTTP 413 Request Entity Too Large response."
+            "description": "Maximum size in megabytes of a model request or a filtered JSON POST body on an upstream passthrough route. Larger requests receive an HTTP 413 Request Entity Too Large response."
         },
         "logLevel": {
             "type": "string",
@@ -259,7 +371,7 @@
                 "path": {
                     "type": "string",
                     "minLength": 1,
-                    "description": "SQLite database file path for persistent activity logs."
+                    "description": "SQLite database file path for persistent activity logs, discovered capabilities and startup timing history."
                 },
                 "persistCaptures": {
                     "type": "boolean",
@@ -1063,7 +1175,7 @@
                         "type": "integer",
                         "minimum": 0,
                         "default": 0,
-                        "description": "Overrides allowed number of active parallel requests to a model. 0 uses internal default of 10. >0 overrides default. Requests exceeding limit get HTTP 429."
+                        "description": "Limits active parallel requests to a model. 0 uses the default of 10; excess requests wait in the FIFO queue."
                     },
                     "sendLoadingState": {
                         "type": "boolean",
@@ -1073,6 +1185,16 @@
                         "type": "boolean",
                         "default": false,
                         "description": "If true the model will not show up in /v1/models responses. It can still be used as normal in API requests."
+                    },
+                    "memory": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Per-model reservation. Required in static capacity mode. In dynamic mode this is an optional GiB floor for scheduling. Unprofiled runtimes without a hint run alone."
+                    },
+                    "evictCost": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Relative cost of evicting this model in matrix capacity cost mode. Defaults to this model's memory when omitted."
                     },
                     "timeouts": {
                         "$ref": "#/definitions/timeouts"
@@ -1657,6 +1779,22 @@
             "type": "object",
             "description": "Controls behaviour of the /upstream passthrough endpoint. Recommended to only use in special use cases; leaving it as the default will typically be the best experience.",
             "properties": {
+                "llamaChat": {
+                    "type": "object",
+                    "description": "Optional model-free llama-server that provides shared Llama Chat assets for local model pages.",
+                    "properties": {
+                        "cmd": {
+                            "type": "string",
+                            "description": "Command that starts the model-free llama-server."
+                        },
+                        "proxy": {
+                            "type": "string",
+                            "description": "HTTP loopback URL with a port for the Llama Chat process."
+                        }
+                    },
+                    "required": ["cmd", "proxy"],
+                    "additionalProperties": false
+                },
                 "ignorePaths": {
                     "type": "array",
                     "items": {
@@ -1789,7 +1927,7 @@
                                     "properties": {
                                         "priority": {
                                             "type": "object",
-                                            "description": "Per-model priority. Keys are model IDs or aliases (each model at most once), values are integers (default 0). Higher values are serviced first.",
+                                            "description": "Legacy setting accepted for compatibility; FIFO scheduling ignores priorities.",
                                             "additionalProperties": {
                                                 "type": "integer"
                                             }
@@ -1919,6 +2057,87 @@
                     "required": [
                         "groups"
                     ]
+                }
+            }
+        },
+        {
+            "if": {
+                "required": [
+                    "matrix"
+                ],
+                "properties": {
+                    "matrix": {
+                        "properties": { "dynamicMemory": { "const": false } },
+                        "required": [
+                            "capacity"
+                        ]
+                    }
+                }
+            },
+            "then": {
+                "properties": {
+                    "models": {
+                        "additionalProperties": {
+                            "properties": { "memory": { "minimum": 1 } },
+                            "required": [
+                                "memory"
+                            ]
+                        }
+                    }
+                }
+            }
+        },
+        {
+            "if": {
+                "required": [
+                    "routing"
+                ],
+                "properties": {
+                    "routing": {
+                        "required": [
+                            "router"
+                        ],
+                        "properties": {
+                            "router": {
+                                "required": [
+                                    "use",
+                                    "settings"
+                                ],
+                                "properties": {
+                                    "use": {
+                                        "enum": [
+                                            "matrix"
+                                        ]
+                                    },
+                                    "settings": {
+                                        "required": [
+                                            "matrix"
+                                        ],
+                                        "properties": {
+                                            "matrix": {
+                                                "properties": { "dynamicMemory": { "const": false } },
+                                                "required": [
+                                                    "capacity"
+                                                ]
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "then": {
+                "properties": {
+                    "models": {
+                        "additionalProperties": {
+                            "properties": { "memory": { "minimum": 1 } },
+                            "required": [
+                                "memory"
+                            ]
+                        }
+                    }
                 }
             }
         }

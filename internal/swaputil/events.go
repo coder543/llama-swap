@@ -13,6 +13,7 @@ const ProcessLoadingEventID = 0x0A
 const InferencePausedEventID = 0x0B
 const UpstreamDetectedEventID = 0x0C
 const PeerCatalogChangedEventID = 0x0D
+const CapacityChangedEventID = 0x0E
 
 // ProcessStateChangeEvent is emitted whenever a process transitions between
 // lifecycle states. States are carried as strings so this package stays a leaf
@@ -21,6 +22,8 @@ type ProcessStateChangeEvent struct {
 	ProcessName string
 	OldState    string
 	NewState    string
+	// StartupDuration is set only for a successful starting -> ready transition.
+	StartupDuration time.Duration
 }
 
 func (e ProcessStateChangeEvent) Type() uint32 {
@@ -130,3 +133,8 @@ type PeerCatalogChangedEvent struct {
 func (e PeerCatalogChangedEvent) Type() uint32 {
 	return PeerCatalogChangedEventID
 }
+
+// CapacityChangedEvent refreshes the live memory budget and model reservations.
+type CapacityChangedEvent struct{}
+
+func (CapacityChangedEvent) Type() uint32 { return CapacityChangedEventID }

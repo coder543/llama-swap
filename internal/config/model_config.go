@@ -322,15 +322,18 @@ type ModelConfig struct {
 	// Capabilities defines what modalities and features the model supports.
 	Capabilities ModelCapConfig `yaml:"capabilities"`
 
+	// Capacity-based matrix settings. Memory is measured in the same arbitrary
+	// units as matrix.capacity. Dynamic mode accepts an optional GiB hint. The
+	// pointer preserves an explicitly configured zero cost.
+	Memory          int  `yaml:"memory"`
+	MatrixEvictCost *int `yaml:"evictCost"`
+
 	// Copy of HealthCheckTimeout from global config
 	HealthCheckTimeout int `yaml:"healthCheckTimeout"`
 }
 
-// UnmarshalYAML applies model defaults and checks capacity values before YAML
-// numeric conversions can truncate fractional requirements or eviction costs.
-func (m *ModelConfig) UnmarshalYAML(node *yaml.Node) error {
-	type rawModelConfig ModelConfig
-	defaults := rawModelConfig{
+func defaultModelConfig() ModelConfig {
+	defaults := ModelConfig{
 		Cmd:              "",
 		CmdStop:          "",
 		Proxy:            MODEL_CONFIG_DEFAULT_PROXY,
@@ -361,15 +364,22 @@ func (m *ModelConfig) UnmarshalYAML(node *yaml.Node) error {
 		defaults.CmdStop = "taskkill /f /t /pid ${PID}"
 	}
 
+	return defaults
+}
+
+// UnmarshalYAML checks resource units before numeric conversions can truncate them.
+func (m *ModelConfig) UnmarshalYAML(node *yaml.Node) error {
+	type rawModelConfig ModelConfig
+	defaults := rawModelConfig(defaultModelConfig())
+	if err := validateResourceIntegers(node, "evict_cost", "memory", "evictCost"); err != nil {
+		return err
+	}
 	for i := 0; i+1 < len(node.Content); i += 2 {
 		key, value := node.Content[i].Value, node.Content[i+1]
 		if key == "capacities" {
 			if err := validateCapacityMap(value, "capacities"); err != nil {
 				return err
 			}
-		}
-		if key == "evict_cost" && value.Tag != "!!int" {
-			return fmt.Errorf("evict_cost must be an integer")
 		}
 	}
 	if err := node.Decode(&defaults); err != nil {

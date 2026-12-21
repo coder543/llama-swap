@@ -189,6 +189,32 @@ func TestNewPeer_FQNPrecedesCollidingBareModel(t *testing.T) {
 	}
 }
 
+func TestPeer_ServeHTTP_ChangedCatalogRejectsStaleGrant(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("forwarded to a peer outside the original grant")
+	}))
+	defer upstream.Close()
+	proxy, _ := url.Parse(upstream.URL)
+	// p1 stopped advertising model. Its qualified name is now a short
+	// name belonging to p2.
+	pr, err := NewPeer(config.Config{Peers: config.PeerDictionaryConfig{
+		"p2": {Proxy: upstream.URL, ProxyURL: proxy, Models: []string{"p1/model"}},
+	}}, testLogger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	req = req.WithContext(swaputil.SetContext(req.Context(), swaputil.ReqContextData{
+		Model: "p1/model", ModelID: "p1/model",
+		GrantedPeer: &config.PeerTarget{PeerID: "p1", ModelID: "model"},
+	}))
+	w := httptest.NewRecorder()
+	pr.ServeHTTP(w, req)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("response = %d, want 404", w.Code)
+	}
+}
+
 func TestPeer_ServeHTTP_QualifiedModelRewritten(t *testing.T) {
 	var upstreamModel string
 	testServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

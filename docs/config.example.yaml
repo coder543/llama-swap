@@ -51,10 +51,12 @@ logTimeFormat: ""
 #   keep printing them to stdout.
 logToStdout: "proxy"
 
-# store: persistent storage for activity metrics state
+# store: persistent storage for activity, discovered capabilities and startup timing
 # - optional, default: in-memory sqlite database capped by metricsMaxInMemory
 # - path is a sqlite database file path
 # - file-backed sqlite keeps activity logs across restarts
+# - also preserves the last three successful startup times per model, used
+#   for estimated loading progress when the backend reports no progress
 # - persistCaptures: keep request/response captures in a second sqlite file
 #   next to path, named with _captures added to the base name, so
 #   /path/to/file.sqlite stores captures in /path/to/file_captures.sqlite
@@ -220,13 +222,12 @@ unloadTimeout: 10
 # - optional, default: 0 (no limit)
 # - unlike models.*.concurrencyLimit, this is a single semaphore shared by
 #   every model rather than a per-model limit
-# - requests that exceed the limit receive an HTTP 429 Too Many Requests
-#   response immediately, rather than being queued
-# - see issue #1086
+# - requests wait for a slot when the limit is reached
 globalConcurrencyLimit: 0
 
 # maxRequestBodyMB: maximum size, in megabytes, of a request body sent to a
 # model endpoint (chat, completions, embeddings, audio, images, etc.)
+# - also applies to JSON POST bodies filtered on /upstream/<model>/...
 # - optional, default: 250
 # - must be 1 or more
 # - larger requests receive an HTTP 413 Request Entity Too Large response
@@ -420,6 +421,11 @@ tailcat:
 # - recommended to only use in special use cases. Leaving it as the
 #   default will typically be the best experience
 upstream:
+  # Optionally serve Llama Chat assets from one model-free local llama-server.
+  # llamaChat:
+  #   cmd: /path/to/llama-server --host 127.0.0.1 --port 19391 --models-dir /path/to/empty --no-models-autoload --offline --ui
+  #   proxy: http://127.0.0.1:19391
+
   # ignorePaths: list of RE2 compatible regular expressions
   # - default: (see below)
   # - any request to a path matching any of the regular expressions
@@ -511,6 +517,15 @@ selectors:
 # - model settings have default values that are used if they are not defined here
 # - the model's ID is available in the ${MODEL_ID} macro, also available in macros defined above
 # - below are examples of the all the settings a model can have
+# Optional offline GGUF discovery. Set cacheDir to the Hugging Face hub
+# containing models--*/snapshots/. Rescans on startup and config reload.
+# ggufDiscovery:
+#   cacheDir: /path/to/huggingface/hub
+#   server: /path/to/llama-server
+#   args: [--parallel, "1", --fit-ctx, "16384"]
+#   presets: [/path/to/models.ini]
+#   memory: 12  # required only with a static capacity matrix
+
 models:
   # keys are the model names used in API requests
   "gpt-oss-120b":
@@ -694,7 +709,7 @@ models:
     # - useful for limiting the number of active parallel requests a model can process
     # - must be set per model
     # - any number greater than 0 will override the internal default value of 10
-    # - any requests that exceeds the limit will receive an HTTP 429 Too Many Requests response
+    # - requests wait in the FIFO queue when the limit is reached
     # - recommended to be omitted and the default used
     concurrencyLimit: 0
 
@@ -983,6 +998,16 @@ routing:
       #
       # A model that appears in no set can only run on its own.
       #
+      # Private capacity mode is an alternative to the set expressions below:
+      # matrix:
+      #   capacity: 128
+      #   dynamicMemory: true  # Apple Silicon only, capacity sizes the shared pool in GiB
+      #   systemReserveMiB: 1024
+      #   strategy: cost # cost (default) or lru
+      # Static capacity requires a positive memory on each model. Dynamic capacity probes llama-server; optional hints allow other runtimes to share the pool.
+      # The UI shows reservations, not measured system/GPU memory usage.
+      # Optional model evictCost overrides memory as its eviction cost.
+      # Do not combine capacity with sets, vars, or evict_costs.
       matrix:
         # vars: optional aliases for model IDs
         # - names may contain alphanumeric, "-", or "." characters (1-32 chars)
@@ -1044,18 +1069,7 @@ routing:
   # The default and only valid scheduler is "fifo"
   scheduler:
     use: fifo
-    settings:
-      fifo:
-        # priority: a dictionary of model ID or alias -> priority
-        # - an alias applies to the model it resolves to; list each model once
-        # - optional, default: empty dictionary
-        # - models default to priority 0
-        # - higher priority requests are serviced first in the queue
-        priority:
-          A: 10
-          B: 5
-          C: 5
-          D: 1
+    # The legacy fifo.priority setting is accepted but no longer changes order.
 
 # peers: a dictionary of remote peers and models they provide
 # - optional, default empty dictionary

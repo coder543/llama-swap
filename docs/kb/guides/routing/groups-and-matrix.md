@@ -270,23 +270,11 @@ valid and maintaining explicit matrix combinations would be tedious.
 
 ## Request ordering
 
-Queued requests are FIFO. You can give some models priority:
+Queued requests are served in arrival order. The legacy
+`routing.scheduler.settings.fifo.priority` setting is accepted for
+compatibility but does not change this order.
 
-```yaml
-routing:
-  scheduler:
-    use: fifo
-    settings:
-      fifo:
-        priority:
-          interactive-model: 10
-          batch-model: 1
-```
-
-Higher numbers are serviced first. Models default to 0.
-
-A key can be a model ID or one of its aliases, and an alias sets the
-priority of the model it resolves to. List each model once: naming the same
+Keys can be model IDs or aliases. List each model once. Naming the same
 model by its ID and an alias (or by two aliases) stops the config from
 loading with `routing.scheduler.settings.fifo.priority lists model "..."
 more than once (by ID or alias)`.

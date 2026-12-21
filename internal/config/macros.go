@@ -22,8 +22,9 @@ type modelMacroConfig struct {
 }
 
 type configMacroConfig struct {
-	Macros MacroList                   `yaml:"macros"`
-	Models map[string]modelMacroConfig `yaml:"models"`
+	nextPort int
+	Macros   MacroList                   `yaml:"macros"`
+	Models   map[string]modelMacroConfig `yaml:"models"`
 }
 
 // validateMacro validates macro name and value constraints
@@ -205,6 +206,7 @@ func resolveConfigMacros(yamlStr string) (map[string]any, configMacroConfig, err
 	if err := validateConfigMacroUses(raw); err != nil {
 		return nil, configMacroConfig{}, err
 	}
+	declarations.nextPort = nextPort
 	return raw, declarations, nil
 }
 

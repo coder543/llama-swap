@@ -8,6 +8,7 @@ import (
 	"github.com/mostlygeek/llama-swap/internal/config"
 	"github.com/mostlygeek/llama-swap/internal/logmon"
 	"github.com/mostlygeek/llama-swap/internal/process"
+	"github.com/mostlygeek/llama-swap/internal/router/scheduler"
 )
 
 // Capacity shares process and scheduling machinery with Group and Matrix.
@@ -22,7 +23,7 @@ func NewCapacity(conf config.Config, logs *logmon.Group) (*Capacity, error) {
 	}
 	planner := &capacitySwapper{capacity: capacity, models: conf.Models, logger: logs.ProxyLogs}
 	processes := make(map[string]process.Process, len(conf.Models))
-	base, err := newBaseRouter("capacity", conf, processes, logs.ProxyLogs, planner)
+	base, err := newBaseRouter("capacity", conf, processes, logs.ProxyLogs, poolPlanner{planner})
 	if err != nil {
 		return nil, fmt.Errorf("creating base router: %w", err)
 	}
@@ -37,6 +38,16 @@ func NewCapacity(conf config.Config, logs *logmon.Group) (*Capacity, error) {
 	}
 	go base.run()
 	return &Capacity{baseRouter: base}, nil
+}
+
+// poolPlanner passes the resident set and in-flight counts to the multi-pool router.
+type poolPlanner struct{ *capacitySwapper }
+
+func (p poolPlanner) EvictionFor(target string, state scheduler.PlanningState) scheduler.EvictionDecision {
+	return scheduler.EvictionDecision{Evict: p.capacitySwapper.EvictionFor(target, state.Running, state.InFlight)}
+}
+func (p poolPlanner) OnSwapStart(target string, state scheduler.PlanningState) {
+	p.capacitySwapper.OnSwapStart(target, state.Running, state.InFlight)
 }
 
 type capacitySwapper struct {

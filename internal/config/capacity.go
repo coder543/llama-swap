@@ -3,10 +3,23 @@ package config
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
 	"gopkg.in/yaml.v3"
 )
+
+// validateResourceIntegers checks scalar settings before yaml.v3 can
+// truncate a fractional memory reservation or eviction cost.
+func validateResourceIntegers(node *yaml.Node, fields ...string) error {
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		key, value := node.Content[i].Value, node.Content[i+1]
+		if slices.Contains(fields, key) && value.Tag != "!!int" {
+			return fmt.Errorf("%s must be an integer", key)
+		}
+	}
+	return nil
+}
 
 // CapacityConfig declares independent resource limits in operator-chosen units.
 // Each model uses the same units as the pools it references.

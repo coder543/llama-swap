@@ -1,6 +1,7 @@
 package router
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"slices"
@@ -10,6 +11,7 @@ import (
 	"github.com/mostlygeek/llama-swap/internal/logmon"
 	"github.com/mostlygeek/llama-swap/internal/matrix"
 	"github.com/mostlygeek/llama-swap/internal/process"
+	"github.com/mostlygeek/llama-swap/internal/router/scheduler"
 )
 
 type Matrix struct {
@@ -21,29 +23,55 @@ func NewMatrix(conf config.Config, logs *logmon.Group) (*Matrix, error) {
 	if mtx == nil {
 		return nil, fmt.Errorf("matrix router requires a matrix configuration")
 	}
-	if mtx.Program() == nil {
+	if mtx.Capacity != 0 || mtx.Program() == nil {
 		if err := config.ValidateMatrix(mtx, conf.Models); err != nil {
 			return nil, fmt.Errorf("compiling matrix configuration: %w", err)
 		}
 	}
-	models, mode := mtx.Program().SynthesizedOrphans()
-	switch mode {
-	case "synthesized":
-		logs.ProxyLogs.Infof("matrix: synthesized set %q = (%s)", matrix.OrphanSetName, strings.Join(models, " | "))
-	case "empty":
-		logs.ProxyLogs.Infof("matrix: synthesized set %q is empty; +%s terms dropped", matrix.OrphanSetName, matrix.OrphanSetName)
-	case "user-defined":
-		logs.ProxyLogs.Infof("matrix: set %q is user-defined; orphan synthesis disabled", matrix.OrphanSetName)
-	}
 
-	swapper := &matrixSwapper{
-		solver: newMatrixSolver(mtx.Program(), mtx.ResolvedEvictCosts()),
-		logger: logs.ProxyLogs,
+	processes := make(map[string]process.Process, len(conf.Models))
+	var dynamic *metalCapacity
+	var swapper scheduler.Swapper
+	if mtx.CapacityMode() {
+		memory := make(map[string]int, len(conf.Models))
+		costs := make(map[string]int)
+		for modelID, modelConfig := range conf.Models {
+			memory[modelID] = modelConfig.Memory
+
+			if modelConfig.MatrixEvictCost != nil {
+				costs[modelID] = *modelConfig.MatrixEvictCost
+			}
+		}
+		if mtx.DynamicMemory {
+			var err error
+			dynamic, err = newMetalCapacity(mtx, conf.Models, processes, logs.ProxyLogs)
+			if err != nil {
+				return nil, err
+			}
+		}
+		swapper = &memorySwapper{
+			dynamic: dynamic,
+			solver:  newCapacitySolver(mtx.Capacity, memory, costs, capacityStrategy(mtx.Strategy)),
+			logger:  logs.ProxyLogs,
+		}
+	} else {
+		models, mode := mtx.Program().SynthesizedOrphans()
+		switch mode {
+		case "synthesized":
+			logs.ProxyLogs.Infof("matrix: synthesized set %q = (%s)", matrix.OrphanSetName, strings.Join(models, " | "))
+		case "empty":
+			logs.ProxyLogs.Infof("matrix: synthesized set %q is empty; +%s terms dropped", matrix.OrphanSetName, matrix.OrphanSetName)
+		case "user-defined":
+			logs.ProxyLogs.Infof("matrix: set %q is user-defined; orphan synthesis disabled", matrix.OrphanSetName)
+		}
+		swapper = &matrixSwapper{
+			solver: newMatrixSolver(mtx.Program(), mtx.ResolvedEvictCosts()),
+			logger: logs.ProxyLogs,
+		}
 	}
 
 	// Build a process for every model in the config. Any model can run alone
-	// even if it is not part of a set; this mirrors proxy.NewMatrix.
-	processes := make(map[string]process.Process, len(conf.Models))
+	// even if it is not part of a set.
 	base, err := newBaseRouter("matrix", conf, processes, logs.ProxyLogs, swapper)
 	if err != nil {
 		return nil, fmt.Errorf("creating base router: %w", err)
@@ -57,10 +85,17 @@ func NewMatrix(conf config.Config, logs *logmon.Group) (*Matrix, error) {
 			base.procCancel()
 			return nil, fmt.Errorf("creating process for %q: %w", mid, err)
 		}
+		if dynamic != nil {
+			p.PrepareCommand = func(ctx context.Context, args []string) ([]string, error) { return dynamic.prepare(ctx, mid, args) }
+		}
 		processes[mid] = p
 	}
 
 	r := &Matrix{baseRouter: base}
+	base.metal = dynamic
+	if dynamic != nil {
+		go dynamic.monitor(base.shutdownCtx)
+	}
 	go base.run()
 	return r, nil
 }
@@ -81,7 +116,8 @@ type matrixSwapper struct {
 	lastValid    bool
 }
 
-func (p *matrixSwapper) EvictionFor(target string, running []string, inFlight map[string]int) []string {
+func (p *matrixSwapper) EvictionFor(target string, state scheduler.PlanningState) scheduler.EvictionDecision {
+	running, inFlight := state.Running, state.InFlight
 	if !p.lastValid || p.lastTarget != target || !slices.Equal(p.lastRunning, running) || !maps.Equal(p.lastInFlight, inFlight) {
 		p.lastResult = p.solver.Solve(target, running, inFlight)
 		p.lastTarget = target
@@ -89,11 +125,12 @@ func (p *matrixSwapper) EvictionFor(target string, running []string, inFlight ma
 		p.lastInFlight = maps.Clone(inFlight)
 		p.lastValid = true
 	}
-	return p.lastResult.Evict
+	return scheduler.EvictionDecision{Evict: p.lastResult.Evict}
 }
 
-func (p *matrixSwapper) OnSwapStart(target string, running []string, inFlight map[string]int) {
-	p.EvictionFor(target, running, inFlight)
+func (p *matrixSwapper) OnSwapStart(target string, state scheduler.PlanningState) {
+	running := state.Running
+	p.EvictionFor(target, state)
 	result := p.lastResult
 	switch {
 	case len(result.Evict) > 0:

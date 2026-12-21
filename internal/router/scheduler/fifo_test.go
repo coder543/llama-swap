@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"net/http"
 	"testing"
 	"time"
 
@@ -22,17 +21,19 @@ import (
 
 // stubPlanner returns a fixed eviction list per target.
 type stubPlanner struct {
-	evict map[string][]string
+	evict   map[string][]string
+	blocked map[string]bool
 }
 
-func (s *stubPlanner) EvictionFor(target string, _ []string, _ map[string]int) []string {
-	if s.evict == nil {
-		return nil
+func (s *stubPlanner) EvictionFor(target string, _ PlanningState) EvictionDecision {
+	decision := EvictionDecision{Blocked: s.blocked[target]}
+	if s.evict != nil {
+		decision.Evict = s.evict[target]
 	}
-	return s.evict[target]
+	return decision
 }
 
-func (s *stubPlanner) OnSwapStart(string, []string, map[string]int) {}
+func (s *stubPlanner) OnSwapStart(string, PlanningState) {}
 
 // grantRec is one GrantError / GrantServe call. err!=nil marks an error grant;
 // otherwise it is a serve grant and serve reports whether the caller received it.
@@ -194,21 +195,6 @@ func assertAdmitted(t *testing.T, req HandlerReq) {
 	}
 }
 
-func assertAdmission429(t *testing.T, req HandlerReq) {
-	t.Helper()
-	var httpErr swaputil.HTTPError
-	err := admitErr(t, req)
-	if !errors.As(err, &httpErr) {
-		t.Fatalf("admission err=%v want HTTPError", err)
-	}
-	if httpErr.StatusCode() != http.StatusTooManyRequests {
-		t.Fatalf("StatusCode()=%d want 429", httpErr.StatusCode())
-	}
-	if httpErr.Header().Get("Retry-After") == "" {
-		t.Fatal("missing Retry-After header")
-	}
-}
-
 func TestFIFO_SendAdmission_CancelledContextWins(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -262,7 +248,7 @@ func TestFIFO_FastPath(t *testing.T) {
 	}
 }
 
-func TestFIFO_GrantSetsPriorityMetadata(t *testing.T) {
+func TestFIFO_GrantOmitsPriorityMetadata(t *testing.T) {
 	eff := newFakeEffects()
 	eff.states["a"] = process.StateReady
 	cfg := config.FifoConfig{Priority: map[string]int{"a": 7}}
@@ -278,8 +264,8 @@ func TestFIFO_GrantSetsPriorityMetadata(t *testing.T) {
 	if !ok {
 		t.Fatal("context data missing from granted request")
 	}
-	if data.Metadata["fifo_priority"] != "7" {
-		t.Errorf("fifo_priority = %q, want 7", data.Metadata["fifo_priority"])
+	if _, exists := data.Metadata["fifo_priority"]; exists {
+		t.Error("strict FIFO must not report an effective priority")
 	}
 }
 
@@ -486,7 +472,7 @@ func TestFIFO_QueueCollation(t *testing.T) {
 		"c": {"a", "b"},
 	}}, eff)
 
-	for _, id := range []string{"a", "b", "c", "a", "b", "c"} {
+	for _, id := range []string{"a", "a", "b", "b", "c", "c"} {
 		s.OnRequest(req(id))
 	}
 
@@ -556,6 +542,83 @@ func TestFIFO_GrantServeFalseDoesNotLeakInFlight(t *testing.T) {
 	s.OnRequest(req("b"))
 	if eff.startsFor("b") != 1 {
 		t.Fatalf("StartSwap(b)=%d want 1 (no leaked in-flight on a)", eff.startsFor("b"))
+	}
+}
+
+func TestFIFO_GrantServeRecordsRecency(t *testing.T) {
+	eff := newFakeEffects()
+	eff.states["a"] = process.StateReady
+	eff.states["b"] = process.StateStopped
+	s := newFIFO(&stubPlanner{}, eff)
+
+	s.OnRequest(req("a"))
+	if got := s.lastGranted["a"]; got != 1 {
+		t.Fatalf("lastGranted[a]=%d want 1 after successful fast-path grant", got)
+	}
+	s.OnServeDone(ServeDoneEvent{ModelID: "a"})
+
+	eff.serveResult["a"] = false
+	s.OnRequest(req("a"))
+	if got := s.lastGranted["a"]; got != 1 {
+		t.Fatalf("lastGranted[a]=%d want unchanged after failed grant", got)
+	}
+
+	s.OnRequest(req("b"))
+	if _, ok := s.lastGranted["b"]; ok {
+		t.Fatal("cold model marked recently used before its handler was granted")
+	}
+	eff.states["b"] = process.StateReady
+	s.OnSwapDone(eff.swapDone("b", nil))
+	if got := s.lastGranted["b"]; got != 2 {
+		t.Fatalf("lastGranted[b]=%d want 2 after post-swap grant", got)
+	}
+}
+
+func TestFIFO_PlanningStateProtectsServingAndLoadingModels(t *testing.T) {
+	eff := newFakeEffects()
+	eff.states["serving"] = process.StateReady
+	s := newFIFO(&stubPlanner{}, eff)
+	s.inFlight["serving"] = 1
+	s.active["loading"] = &activeSwap{modelID: "loading"}
+	s.lastGranted["serving"] = 7
+
+	state := s.planningState("")
+	if len(state.Running) != 2 || state.Running[0] != "loading" || state.Running[1] != "serving" {
+		t.Fatalf("Running=%v want [loading serving]", state.Running)
+	}
+	for _, model := range []string{"loading", "serving"} {
+		if _, ok := state.Protected[model]; !ok {
+			t.Errorf("Protected missing %q: %v", model, state.Protected)
+		}
+	}
+	if got := state.LastGranted["serving"]; got != 7 {
+		t.Errorf("LastGranted[serving]=%d want 7", got)
+	}
+}
+
+func TestFIFO_BlockedDecisionQueuesUntilProtectedRequestFinishes(t *testing.T) {
+	eff := newFakeEffects()
+	eff.states["a"] = process.StateReady
+	eff.states["b"] = process.StateStopped
+	planner := &stubPlanner{
+		evict:   map[string][]string{"b": {"a"}},
+		blocked: map[string]bool{"b": true},
+	}
+	s := newFIFO(planner, eff)
+
+	s.OnRequest(req("a"))
+	s.OnRequest(req("b"))
+	if got := len(s.queued); got != 1 {
+		t.Fatalf("queue len=%d want 1", got)
+	}
+	if got := eff.startsFor("b"); got != 0 {
+		t.Fatalf("StartSwap(b)=%d while decision blocked", got)
+	}
+
+	planner.blocked["b"] = false
+	s.OnServeDone(ServeDoneEvent{ModelID: "a"})
+	if got := eff.startsFor("b"); got != 1 {
+		t.Fatalf("StartSwap(b)=%d want 1 after protected request finished", got)
 	}
 }
 
@@ -678,9 +741,9 @@ func TestFIFO_OnUnload_DropsQueuedRequests(t *testing.T) {
 	}
 }
 
-// TestFIFO_PriorityQueueOrder verifies queued requests are ordered by descending
-// priority, with arrival (FIFO) order preserved among equal-priority models.
-func TestFIFO_PriorityQueueOrder(t *testing.T) {
+// TestFIFO_LegacyPriorityIgnored verifies strict arrival order even when the
+// legacy priority setting is present.
+func TestFIFO_LegacyPriorityIgnored(t *testing.T) {
 	eff := newFakeEffects()
 	for _, m := range []string{"z", "A", "B", "C", "D"} {
 		eff.states[m] = process.StateStopped
@@ -702,7 +765,7 @@ func TestFIFO_PriorityQueueOrder(t *testing.T) {
 	for i, q := range s.queued {
 		got[i] = q.Model
 	}
-	want := []string{"A", "B", "C", "D"}
+	want := []string{"B", "D", "C", "A"}
 	if len(got) != len(want) {
 		t.Fatalf("queue=%v want %v", got, want)
 	}
@@ -813,10 +876,79 @@ func newFIFOWithLimit(t *testing.T, model string, limit int) (*FIFO, *fakeEffect
 	return s, eff
 }
 
-// TestFIFO_ConcurrencyLimit_RejectsOverLimit verifies that a request arriving
-// while the model is at capacity gets rejected during admission, before it can
-// be queued or served, and that a new request succeeds once capacity returns.
-func TestFIFO_ConcurrencyLimit_RejectsOverLimit(t *testing.T) {
+func TestFIFO_CompetingModelsPreserveArrivalOrder(t *testing.T) {
+	eff := newFakeEffects()
+	eff.states["tts"] = process.StateReady
+	eff.states["other"] = process.StateStopped
+	planner := &stubPlanner{evict: map[string][]string{"other": {"tts"}}}
+	s := NewFIFO("test", logmon.NewWriter(io.Discard), planner, config.FifoConfig{}, map[string]config.ModelConfig{
+		"tts": {ConcurrencyLimit: 2}, "other": {},
+	}, eff)
+	// Two TTS requests run together. The third waits, then a competing model
+	// and two more TTS requests follow in that exact order.
+	for _, id := range []string{"tts", "tts", "tts", "other", "tts", "tts"} {
+		r := reqCh(id)
+		s.OnRequest(r)
+		assertAdmitted(t, r)
+	}
+	if eff.served("tts") != 2 || len(s.queued) != 4 {
+		t.Fatalf("served=%d queued=%d", eff.served("tts"), len(s.queued))
+	}
+	// One slot frees: the older TTS request runs immediately, but later TTS
+	// requests cannot bypass the competing request.
+	s.OnServeDone(ServeDoneEvent{ModelID: "tts"})
+	if eff.served("tts") != 3 || len(s.queued) != 3 || eff.startsFor("other") != 0 {
+		t.Fatalf("served=%d queued=%d other starts=%d", eff.served("tts"), len(s.queued), eff.startsFor("other"))
+	}
+	s.OnServeDone(ServeDoneEvent{ModelID: "tts"})
+	if eff.startsFor("other") != 0 {
+		t.Fatal("swapped out an active model")
+	}
+	s.OnServeDone(ServeDoneEvent{ModelID: "tts"})
+	if eff.startsFor("other") != 1 {
+		t.Fatal("competing model did not start after TTS drained")
+	}
+	eff.states["tts"] = process.StateStopped
+	eff.states["other"] = process.StateReady
+	planner.evict["tts"] = []string{"other"}
+	s.OnSwapDone(eff.swapDone("other", nil))
+	if eff.served("other") != 1 || eff.startsFor("tts") != 0 {
+		t.Fatal("TTS bypassed the competing request")
+	}
+	s.OnServeDone(ServeDoneEvent{ModelID: "other"})
+	if eff.startsFor("tts") != 1 {
+		t.Fatal("TTS did not restart")
+	}
+	eff.states["other"] = process.StateStopped
+	eff.states["tts"] = process.StateReady
+	planner.evict["tts"] = nil
+	s.OnSwapDone(eff.swapDone("tts", nil))
+	if eff.served("tts") != 5 || len(s.queued) != 0 {
+		t.Fatalf("served=%d queued=%d", eff.served("tts"), len(s.queued))
+	}
+}
+
+func TestFIFO_CancelHeadUnblocksFollowingRequest(t *testing.T) {
+	s, eff := newFIFOWithLimit(t, "tts", 1)
+	eff.states["other"] = process.StateStopped
+	s.planner = &stubPlanner{blocked: map[string]bool{"other": true}}
+	s.OnRequest(reqCh("tts"))
+	head := reqCh("other")
+	s.OnRequest(head)
+	s.OnRequest(reqCh("tts"))
+	s.OnServeDone(ServeDoneEvent{ModelID: "tts"})
+	if eff.served("tts") != 1 {
+		t.Fatal("later request bypassed blocked head")
+	}
+	s.OnCancel(head)
+	if eff.served("tts") != 2 {
+		t.Fatal("cancelling the head did not drain the queue")
+	}
+}
+
+// TestFIFO_ConcurrencyLimit_QueuesOverLimit verifies that excess requests wait
+// for an available serving slot.
+func TestFIFO_ConcurrencyLimit_QueuesOverLimit(t *testing.T) {
 	s, eff := newFIFOWithLimit(t, "a", 1)
 
 	// First request: served (inFlight 0 → 1).
@@ -827,10 +959,10 @@ func TestFIFO_ConcurrencyLimit_RejectsOverLimit(t *testing.T) {
 		t.Fatalf("served(a)=%d want 1", got)
 	}
 
-	// Second request while slot is occupied: rejected at admission with 429.
+	// Second request waits while the slot is occupied.
 	r2 := req("a")
 	s.OnRequest(r2)
-	assertAdmission429(t, r2)
+	assertAdmitted(t, r2)
 	if got := eff.errored("a"); got != 0 {
 		t.Fatalf("errored(a)=%d want 0 (over-limit rejects before grant)", got)
 	}
@@ -862,10 +994,10 @@ func TestFIFO_ConcurrencyLimit_DefaultIsTen(t *testing.T) {
 		t.Fatalf("served(a)=%d want 10 (default limit)", got)
 	}
 
-	// 11th request is rejected.
+	// The 11th request waits.
 	r := req("a")
 	s.OnRequest(r)
-	assertAdmission429(t, r)
+	assertAdmitted(t, r)
 	if got := eff.errored("a"); got != 0 {
 		t.Fatalf("errored(a)=%d want 0 (over default limit rejects before grant)", got)
 	}
@@ -884,7 +1016,7 @@ func TestFIFO_ConcurrencyLimit_CustomLimit(t *testing.T) {
 	s.OnRequest(r3)
 	assertAdmitted(t, r1)
 	assertAdmitted(t, r2)
-	assertAdmission429(t, r3)
+	assertAdmitted(t, r3)
 
 	if got := eff.served("a"); got != 2 {
 		t.Fatalf("served(a)=%d want 2 (custom limit)", got)
@@ -895,8 +1027,7 @@ func TestFIFO_ConcurrencyLimit_CustomLimit(t *testing.T) {
 }
 
 // TestFIFO_ConcurrencyLimit_SwapWaiters verifies that when more swap waiters
-// exist than the concurrency limit, excess waiters are rejected during
-// admission rather than after the loading stream has started.
+// exist than the concurrency limit, excess waiters remain queued.
 func TestFIFO_ConcurrencyLimit_SwapWaiters(t *testing.T) {
 	eff := newFakeEffects()
 	eff.states["a"] = process.StateStopped
@@ -905,7 +1036,7 @@ func TestFIFO_ConcurrencyLimit_SwapWaiters(t *testing.T) {
 	}
 	s := NewFIFO("test", logmon.NewWriter(io.Discard), &stubPlanner{}, config.FifoConfig{}, models, eff)
 
-	// Three requests arrive while model is loading: one starts swap, two join.
+	// Three requests arrive while model is loading: two reserve slots and one waits.
 	r1 := req("a")
 	r2 := req("a")
 	r3 := req("a")
@@ -914,7 +1045,7 @@ func TestFIFO_ConcurrencyLimit_SwapWaiters(t *testing.T) {
 	s.OnRequest(r3)
 	assertAdmitted(t, r1)
 	assertAdmitted(t, r2)
-	assertAdmission429(t, r3)
+	assertAdmitted(t, r3)
 
 	if got := eff.startsFor("a"); got != 1 {
 		t.Fatalf("StartSwap(a)=%d want 1", got)
@@ -923,7 +1054,7 @@ func TestFIFO_ConcurrencyLimit_SwapWaiters(t *testing.T) {
 		t.Fatalf("waiters=%d want 2 (third request must not join)", len(sw.waiters))
 	}
 
-	// Swap completes: only the two admitted requests are served.
+	// Swap completes: the first two requests are served.
 	eff.states["a"] = process.StateReady
 	s.OnSwapDone(eff.swapDone("a", nil))
 
@@ -953,15 +1084,15 @@ func TestFIFO_ConcurrencyLimit_QueuedWaitersReserveCapacity(t *testing.T) {
 	s.OnRequest(bReq)  // StartSwap(b)
 	s.OnRequest(aReq1) // queued behind b
 	s.OnRequest(aReq2) // queued behind b
-	s.OnRequest(aReq3) // rejected before queueing
+	s.OnRequest(aReq3) // queued behind b
 
 	assertAdmitted(t, bReq)
 	assertAdmitted(t, aReq1)
 	assertAdmitted(t, aReq2)
-	assertAdmission429(t, aReq3)
+	assertAdmitted(t, aReq3)
 
-	if got := len(s.queued); got != 2 {
-		t.Fatalf("queue len=%d want 2", got)
+	if got := len(s.queued); got != 3 {
+		t.Fatalf("queue len=%d want 3", got)
 	}
 	if got := eff.startsFor("a"); got != 0 {
 		t.Fatalf("StartSwap(a)=%d want 0 while b is loading", got)
@@ -1001,14 +1132,14 @@ func TestFIFO_ConcurrencyLimit_CancelledQueuedWaiterReleasesReservation(t *testi
 	s.OnRequest(rejectedReq)
 	assertAdmitted(t, bReq)
 	assertAdmitted(t, cancelledReq)
-	assertAdmission429(t, rejectedReq)
+	assertAdmitted(t, rejectedReq)
 
 	s.OnCancel(cancelledReq)
 	s.OnRequest(retryReq)
 	assertAdmitted(t, retryReq)
 
-	if got := len(s.queued); got != 1 {
-		t.Fatalf("queue len=%d want 1 after cancel and retry", got)
+	if got := len(s.queued); got != 2 {
+		t.Fatalf("queue len=%d want 2 after cancel and retry", got)
 	}
 }
 
@@ -1019,15 +1150,16 @@ type recordingPlanner struct {
 	running map[string][]string
 }
 
-func (p *recordingPlanner) EvictionFor(target string, running []string, _ map[string]int) []string {
+func (p *recordingPlanner) EvictionFor(target string, state PlanningState) EvictionDecision {
+	running := state.Running
 	if p.running == nil {
 		p.running = map[string][]string{}
 	}
 	p.running[target] = append([]string(nil), running...)
-	return p.evict[target]
+	return EvictionDecision{Evict: p.evict[target]}
 }
 
-func (p *recordingPlanner) OnSwapStart(string, []string, map[string]int) {}
+func (p *recordingPlanner) OnSwapStart(string, PlanningState) {}
 
 func TestFIFO_Evictions(t *testing.T) {
 	eff := newFakeEffects()
@@ -1078,5 +1210,27 @@ func TestFIFO_Evictions(t *testing.T) {
 	}
 	if len(eff.starts) != startsBefore || len(eff.stops) != 0 {
 		t.Errorf("Evictions must not start or stop anything")
+	}
+}
+
+func TestFIFO_NoAutoloadAfterQueuedEviction(t *testing.T) {
+	eff := newFakeEffects()
+	eff.states["a"] = process.StateReady
+	eff.states["b"] = process.StateStopped
+	s := newFIFO(&stubPlanner{evict: map[string][]string{"b": {"a"}}}, eff)
+	s.OnRequest(req("a"))
+	s.OnRequest(req("b"))
+	props := req("a")
+	props.NoAutoload = true
+	s.OnRequest(props)
+	if len(s.queued) != 2 {
+		t.Fatalf("expected B and metadata queued behind A, got %v", s.queued)
+	}
+	s.OnServeDone(ServeDoneEvent{ModelID: "a"})
+	eff.states["a"] = process.StateStopped
+	eff.states["b"] = process.StateReady
+	s.OnSwapDone(eff.swapDone("b", nil))
+	if eff.startsFor("a") != 0 || eff.errored("a") != 1 || s.reserved["a"] != 0 {
+		t.Fatalf("metadata request triggered a restart or leaked a reservation: %+v %+v", eff, s.reserved)
 	}
 }
