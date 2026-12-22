@@ -296,7 +296,6 @@ func (s *realtimeSession) fill(tm *ActivityLogEntry) {
 	tm.Tokens.DraftRounds = -1
 	tm.Tokens.PromptMs = -1
 	tm.Tokens.DecodeMs = -1
-	tm.Tokens.QueueMs = -1
 	tm.Tokens.CacheRestoreMs = -1
 	tm.Tokens.PromptPerSecond = -1
 	tm.Tokens.TokensPerSecond = -1

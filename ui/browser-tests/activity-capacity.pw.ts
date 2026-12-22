@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 
 test.beforeEach(async ({ page }) => {
   await page.addInitScript(() => {
@@ -42,6 +42,69 @@ test.beforeEach(async ({ page }) => {
   });
   await page.route("**/v1/models", (route) => route.fulfill({ json: { data: [] } }));
 });
+
+async function openTiming(page: Page, queue: number, other: number) {
+  await page.route("**/api/metrics/activity?*", (route) => route.fulfill({ json: {
+    data: [{
+      id: 9, model: "zeta", timestamp: new Date().toISOString(), src: "test",
+      req_path: "/v1/chat/completions", resp_status_code: 200, resp_content_type: "text/event-stream",
+      duration_ms: 9000 + queue + other, has_capture: true, capture_id: "test",
+      tokens: { input_tokens: 100, generated_tokens: 80, reasoning_tokens: 60, output_tokens: 20,
+        cache_tokens: 0, queue_ms: queue, prompt_ms: 1000, decode_ms: 8000,
+        prompt_per_second: 100, tokens_per_second: 10 },
+    }],
+    total: 1, total_pages: 1,
+  } }));
+  await page.route("**/api/captures/test", (route) => route.fulfill({ json: {
+    id: 9, req_path: "/v1/chat/completions", req_headers: {}, resp_headers: {}, req_body: "", resp_body: "",
+  } }));
+  await page.goto("/");
+  await expect(page.getByRole("columnheader", { name: /Queued/ })).toBeVisible();
+  if (queue >= 10) {
+    await expect(page.getByRole("cell", { name: (queue / 1000).toFixed(2) + "s", exact: true })).toBeVisible();
+  }
+  await page.getByRole("button", { name: "View", exact: true }).click();
+  return page.getByRole("region", { name: "Request timing" });
+}
+
+test("capture shows queue, prefill and estimated decode shares, hiding labels that do not fit", async ({ page }) => {
+  const panel = await openTiming(page, 1000, 0);
+  const bar = panel.locator('[aria-hidden="true"]');
+  await expect(bar.getByText("1.00s").first()).toBeVisible();
+  await expect(bar.getByText("6.00s")).toBeVisible();
+  await expect(bar.getByText("2.00s")).toBeVisible();
+  const tokens = page.getByRole("table", { name: "Token counts and timings" });
+  await expect(tokens.getByRole("row", { name: /Generated/ })).toContainText("8.00s");
+  await expect(tokens.getByRole("row", { name: /Reasoning/ })).toContainText("6.00s");
+  await expect(tokens.getByText("Queued")).toHaveCount(0);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(bar.getByText("1.00s").first()).toBeHidden();
+  await expect(bar.getByText("6.00s")).toBeVisible();
+  await expect(panel.getByRole("listitem").filter({ hasText: "Queued" })).toContainText("1.00s");
+  await expect(tokens.getByRole("row", { name: /Output/ })).toContainText("2.00s");
+});
+
+for (const ms of [0, 9, 10]) {
+  test(`queue and other at ${ms}ms keep their actual widths or disappear below resolution`, async ({ page }) => {
+    const panel = await openTiming(page, ms, ms);
+    const bar = panel.locator('[aria-hidden="true"]');
+    const expected = ms < 10 ? [1000, 6000, 2000] : [ms, 1000, 6000, 2000, ms];
+    await expect(panel.getByRole("listitem").filter({ hasText: /Queued|Other/ })).toHaveCount(ms < 10 ? 0 : 2);
+    await expect(bar.locator(":scope > div")).toHaveCount(expected.length);
+    await expect(panel.getByText("6.00s", { exact: true }).first()).toBeVisible();
+    for (const width of [1280, 390]) {
+      await page.setViewportSize({ width, height: 844 });
+      const px = await bar.evaluate((el) => {
+        const total = el.getBoundingClientRect().width;
+        return { total, widths: Array.from(el.children, (c) => c.getBoundingClientRect().width) };
+      });
+      expected.forEach((duration, i) => {
+        expect(Math.abs(px.widths[i] - px.total * duration / (9000 + 2 * ms))).toBeLessThan(0.1);
+      });
+      if (ms === 10) await expect(bar.getByText("0.01s").first()).toBeHidden();
+    }
+  });
+}
 
 test("recent requests render while the histogram query is still running", async ({ page }) => {
   let ready!: () => void;

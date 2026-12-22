@@ -87,10 +87,14 @@ func CreateMetricsMiddleware(mm *metricsMonitor, cfg config.Config) chain.Middle
 
 			// The router or peer proxy fills the hint in while dispatching:
 			// where the request went and what kind of server answered it.
-			ctx, _ := hint.New(r.Context())
-			r = r.WithContext(ctx)
-
 			recorder := newBodyCopier(w)
+			if h := hint.From(r.Context()); h != nil {
+				// Count a selector's earlier turn wait in wall time as well.
+				recorder.start = recorder.start.Add(-h.Queued)
+			} else {
+				ctx, _ := hint.New(r.Context())
+				r = r.WithContext(ctx)
+			}
 			if websocket {
 				recorder.realtime = newRealtimeSession()
 			} else {

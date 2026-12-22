@@ -31,10 +31,9 @@ type TokenMetrics struct {
 	// them; -1 means not reported.
 	PromptMs int `json:"prompt_ms"`
 	DecodeMs int `json:"decode_ms"`
-	// QueueMs is how long the request waited in the server queue before
-	// processing, and CacheRestoreMs how long KV-cache state was restored
-	// before prefill. Only Gufo reports either; -1 means not reported.
-	QueueMs        int `json:"queue_ms"`
+	// QueueMs combines llama-swap admission waits and reported upstream queue time.
+	QueueMs int `json:"queue_ms"`
+	// CacheRestoreMs is the reported KV-cache restore before prefill. It may overlap queue time.
 	CacheRestoreMs int `json:"cache_restore_ms"`
 	// ReasoningTokens is the reasoning share of GeneratedTokens.
 	ReasoningTokens int `json:"reasoning_tokens"`

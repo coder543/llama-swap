@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	"github.com/mostlygeek/llama-swap/internal/chain"
+	"github.com/mostlygeek/llama-swap/internal/hint"
 	"golang.org/x/sync/semaphore"
 )
 
@@ -15,7 +16,10 @@ func CreateConcurrencyLimitMiddleware(limit int) chain.Middleware {
 	sem := semaphore.NewWeighted(int64(limit))
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if err := sem.Acquire(r.Context(), 1); err != nil {
+			stopWait := hint.TrackQueue(r.Context())
+			err := sem.Acquire(r.Context(), 1)
+			stopWait()
+			if err != nil {
 				return
 			}
 			defer sem.Release(1)

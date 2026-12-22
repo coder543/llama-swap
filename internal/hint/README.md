@@ -10,9 +10,9 @@ another layer already knows.
 - `Task` names the kind of inference a request performs (`chat`,
   `embedding`, `rerank`, ...).
 - `Request` is a per-request hint carried in the request context. The
-  metrics middleware creates it with `New` before dispatching; the router and
-  peer proxy fill it in through `From`; the middleware reads it after the
-  handler returns to pick a usage parser and label the activity record.
+  request order middleware creates it before selectors can queue. Admission
+  steps record their waits with `TrackQueue`. The router and peer proxy fill
+  in the route and upstream through `From`. Metrics reads it after dispatch.
 
 Rules:
 

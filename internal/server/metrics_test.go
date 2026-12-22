@@ -88,6 +88,45 @@ func TestServer_ActivitySourceForwardedHeaders(t *testing.T) {
 	}
 }
 
+func TestServer_MetricsMiddleware_QueueTime(t *testing.T) {
+	mm := newTestMetricsMonitor(t, logmon.NewWriter(io.Discard), 10, 0)
+	cfg := configWithModels("m")
+	for _, tc := range []struct {
+		body string
+		wait time.Duration
+		want int
+	}{
+		{`{"usage":{"prompt_tokens":1}}`, 0, 0},
+		{`{"usage":{"gufo":{"queue_ms":59}}}`, 2 * time.Second, 2059},
+		{`{"metrics":{"queue_time_ms":30.4}}`, time.Second, 1030},
+		{`{}`, 2 * time.Second, 2000},
+	} {
+		ctx, h := hint.New(t.Context())
+		h.Queued = tc.wait // e.g. selector turn wait before metrics
+		handler := CreateMetricsMiddleware(mm, cfg)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, tc.body)
+		}))
+		handler.ServeHTTP(httptest.NewRecorder(), chatRequest("m").WithContext(ctx))
+		entry := metricsEntries(t, mm)[0]
+		require.Equal(t, tc.want, entry.Tokens.QueueMs)
+		require.GreaterOrEqual(t, entry.DurationMs, int(tc.wait.Milliseconds()))
+	}
+}
+
+func TestMetricsMonitor_StreamingSpeedsExcludeQueue(t *testing.T) {
+	entry := ActivityLogEntry{Tokens: TokenMetrics{
+		QueueMs: 2000, InputTokens: 100, CachedTokens: 20, GeneratedTokens: 21,
+		PromptPerSecond: -1, TokensPerSecond: -1,
+	}}
+	start := time.Now()
+	applyObservedStreamingSpeeds(&entry, start, start.Add(time.Second), start.Add(4*time.Second))
+	require.Equal(t, -1.0, entry.Tokens.TokensPerSecond, "loading messages are not generated tokens")
+	applyObservedStreamingSpeeds(&entry, start, start.Add(3*time.Second), start.Add(4*time.Second))
+	require.Equal(t, 80.0, entry.Tokens.PromptPerSecond)
+	require.Equal(t, 20.0, entry.Tokens.TokensPerSecond)
+}
+
 func TestServer_MetricsMiddleware_OMLX(t *testing.T) {
 	for _, streaming := range []bool{false, true} {
 		name := "JSON"

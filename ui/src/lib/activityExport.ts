@@ -2,7 +2,7 @@
 // Svelte so the arithmetic and rendering rules can be unit tested directly.
 
 import type { ActivityLogEntry } from "./types";
-import { formatAbsoluteTime, formatDuration, formatSpeed, formatTokenCount } from "./format";
+import { formatAbsoluteTime, formatDuration, formatQueue, formatSpeed, formatTokenCount } from "./format";
 
 /** Format a draft acceptance rate as "p% (accepted/drafted)". */
 export function formatDrafted(drafted: number, accepted: number): string {
@@ -218,7 +218,7 @@ export function activityCellText(row: ActivityLogEntry, columnId: string): strin
     case "decode_ms":
       return row.tokens.decode_ms < 0 ? "-" : formatDuration(row.tokens.decode_ms);
     case "queue_ms":
-      return row.tokens.queue_ms < 0 ? "-" : formatDuration(row.tokens.queue_ms, { subSecondMs: true });
+      return formatQueue(row.tokens.queue_ms);
     case "cache_restore_ms":
       return row.tokens.cache_restore_ms < 0
         ? "-"
@@ -261,7 +261,7 @@ export function summaryMarkdown(summary: ActivitySummary): string {
       : "-";
   const prefillTotal = summary.promptMs >= 0 ? formatDuration(summary.promptMs) : "-";
   const decodeTotal = summary.decodeMs >= 0 ? formatDuration(summary.decodeMs) : "-";
-  const queueTotal = summary.queueMs >= 0 ? formatDuration(summary.queueMs, { subSecondMs: true }) : "-";
+  const queueTotal = formatQueue(summary.queueMs);
   const restoreTotal =
     summary.cacheRestoreMs >= 0 ? formatDuration(summary.cacheRestoreMs, { subSecondMs: true }) : "-";
 

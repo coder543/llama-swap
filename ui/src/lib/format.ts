@@ -16,6 +16,13 @@ export function formatDuration(ms: number, opts: FormatDurationOptions = {}): st
   return `${(ms / 1000).toFixed(precision)}s`;
 }
 
+// Two decimal places in seconds resolve waits of at least 10 ms.
+export const timingResolutionMs = 10;
+
+export function formatQueue(ms: number): string {
+  return ms >= timingResolutionMs ? formatDuration(ms) : "-";
+}
+
 /** Format a tokens-per-second value; negative values are reported as "unknown". */
 export function formatSpeed(speed: number): string {
   return speed < 0 ? "unknown" : speed.toFixed(2) + " t/s";

@@ -87,6 +87,9 @@ func applyVLLMMetrics(u *Usage, metrics gjson.Result) {
 			u.Tokens.DraftAccTokens = int(accepted.Int())
 		}
 	}
+	if ms := metrics.Get("queue_time_ms"); ms.Type == gjson.Number && ms.Float() >= 0 {
+		u.Tokens.QueueMs = int(ms.Float())
+	}
 	if ttft := metrics.Get("time_to_first_token_ms").Float(); ttft > 0 {
 		cached := max(u.Tokens.CachedTokens, 0)
 		u.Tokens.PromptPerSecond = float64(u.Tokens.InputTokens-cached) / (ttft / 1000)

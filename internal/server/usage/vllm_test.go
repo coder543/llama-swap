@@ -11,6 +11,7 @@ func TestUsage_VLLM_ChatCompletion(t *testing.T) {
 	u := parseUsageFixture(t, hint.VLLM, "/v1/chat/completions", "vllm/chat_completion.json")
 	assert.Equal(t, 42, u.Tokens.InputTokens)
 	assert.Equal(t, 128, u.Tokens.OutputTokens)
+	assert.Equal(t, 12, u.Tokens.QueueMs)
 	assert.Equal(t, 20, u.Tokens.CachedTokens)
 	// The prompt rate counts only uncached tokens over the time to first
 	// token, which excludes time spent queued.
@@ -25,6 +26,7 @@ func TestUsage_VLLM_ChatCompletionStream(t *testing.T) {
 	assert.True(t, u.Found)
 	assert.Equal(t, 42, u.Tokens.InputTokens)
 	assert.Equal(t, 227, u.Tokens.OutputTokens)
+	assert.Equal(t, 0, u.Tokens.QueueMs)
 	assert.Equal(t, 0, u.Tokens.CachedTokens, "reported, nothing cached")
 	assert.InDelta(t, 42/(136.54924900038168/1000), u.Tokens.PromptPerSecond, 1e-9, "all 42 prompt tokens over time to first token")
 	assert.InDelta(t, 1000/5.561512570794202, u.Tokens.TokensPerSecond, 1e-9, "1000 / mean_itl_ms")

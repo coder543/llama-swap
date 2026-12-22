@@ -927,6 +927,44 @@ func TestBaseRouter_Shutdown_StopsAllProcesses(t *testing.T) {
 	}
 }
 
+func TestBaseRouter_QueueTimeStopsAtAdmission(t *testing.T) {
+	p := newFakeProcess("a")
+	p.serveBlock = make(chan struct{})
+	cfg := config.Config{HealthCheckTimeout: 5, Models: map[string]config.ModelConfig{"a": {ConcurrencyLimit: 1}}}
+	b := newTestBaseWithConfig(t, cfg, map[string]process.Process{"a": p}, &stubPlanner{})
+	send := func() (*hint.Request, chan struct{}) {
+		ctx, h := hint.New(t.Context())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			b.ServeHTTP(httptest.NewRecorder(), newRequestCtx(ctx, "a"))
+		}()
+		return h, done
+	}
+
+	first, firstDone := send()
+	waitSignal(t, p.runStarted, "cold start")
+	const hold = 20 * time.Millisecond
+	time.Sleep(hold)
+	p.setState(process.StateReady)
+	waitSignal(t, p.serveStarted, "inference")
+	waitProcessed(t, b.testProcessed, 2)
+	atAdmission := first.Queued
+
+	second, secondDone := send()
+	waitProcessed(t, b.testProcessed, 1)
+	time.Sleep(hold)
+	close(p.serveBlock)
+	waitSignal(t, firstDone, "first response")
+	waitSignal(t, secondDone, "second response")
+	if first.Queued < hold || first.Queued != atAdmission {
+		t.Errorf("cold wait = %v at admission, %v after inference", atAdmission, first.Queued)
+	}
+	if second.Queued < hold {
+		t.Errorf("concurrency wait = %v, want at least %v", second.Queued, hold)
+	}
+}
+
 func TestBaseRouter_SetsLocalHint(t *testing.T) {
 	a := newFakeProcess("a")
 	a.autoReady = true

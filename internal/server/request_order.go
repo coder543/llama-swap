@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/mostlygeek/llama-swap/internal/chain"
+	"github.com/mostlygeek/llama-swap/internal/hint"
 	"github.com/mostlygeek/llama-swap/internal/swaputil"
 )
 
@@ -35,6 +36,7 @@ func (o *requestOrder) register() *requestTurn {
 }
 
 func (t *requestTurn) Wait(ctx context.Context) bool {
+	defer hint.TrackQueue(ctx)()
 	if ctx.Err() != nil {
 		return false
 	}
@@ -70,7 +72,9 @@ func createRequestOrderMiddleware(order *requestOrder) chain.Middleware {
 			}
 			turn := order.register()
 			defer turn.Release()
-			next.ServeHTTP(w, r.WithContext(swaputil.WithRequestTurn(r.Context(), turn)))
+			// Selectors can wait for their turn before metrics middleware runs.
+			ctx, _ := hint.New(r.Context())
+			next.ServeHTTP(w, r.WithContext(swaputil.WithRequestTurn(ctx, turn)))
 		})
 	}
 }

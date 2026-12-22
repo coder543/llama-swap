@@ -9,9 +9,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/mostlygeek/llama-swap/internal/config"
+	"github.com/mostlygeek/llama-swap/internal/hint"
 	"github.com/mostlygeek/llama-swap/internal/swaputil"
 	"github.com/stretchr/testify/require"
 )
@@ -123,6 +125,32 @@ func TestServer_RequestOrderSlowBody(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestServer_RequestOrderQueueTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		order := &requestOrder{}
+		first := order.register()
+		limit := CreateConcurrencyLimitMiddleware(1)
+		// Hold the turn for one second and the global slot for two more.
+		busy := limit(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			time.Sleep(time.Second)
+			first.Release()
+			time.Sleep(2 * time.Second)
+		}))
+		go busy.ServeHTTP(httptest.NewRecorder(), chatRequest("first"))
+		synctest.Wait()
+
+		var h *hint.Request
+		handle := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			h = hint.From(r.Context())
+			time.Sleep(4 * time.Second)
+		})
+		dispatch := createRequestOrderMiddleware(order)(waitRequestTurn(limit(handle)))
+		dispatch.ServeHTTP(httptest.NewRecorder(), chatRequest("second"))
+		require.NotNil(t, h)
+		require.Equal(t, 3*time.Second, h.Queued)
+	})
 }
 
 func TestServer_RequestOrderCancellation(t *testing.T) {

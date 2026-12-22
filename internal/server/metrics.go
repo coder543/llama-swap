@@ -286,6 +286,7 @@ func (mp *metricsMonitor) newEntry(modelID string, task hint.Task, r *http.Reque
 	// where the request went and which extractor understands the response.
 	upstream := hint.Unknown
 	if h := hint.From(r.Context()); h != nil {
+		tm.Tokens.QueueMs = int(h.Queued.Milliseconds())
 		tm.Route = string(h.Route)
 		tm.PeerID = h.PeerID
 		upstream = h.Upstream
@@ -392,6 +393,10 @@ func (mp *metricsMonitor) record(modelID string, task hint.Task, r *http.Request
 	if u, err := usage.Extract(upstream, r.URL.Path, recorder.Header().Get("Content-Type"), body, recorder.StartTime()); err != nil {
 		mp.logger.Warnf("metrics: %v, path=%s, recording minimal metrics", err, r.URL.Path)
 	} else if u.Found {
+		// An upstream's own queue starts after llama-swap admits the request.
+		if tm.Tokens.QueueMs >= 0 {
+			u.Tokens.QueueMs = tm.Tokens.QueueMs + max(0, u.Tokens.QueueMs)
+		}
 		tm.Tokens = u.Tokens
 		tm.DurationMs = u.DurationMs
 		// Splash includes cached tokens in prompt_n. Remove only the
@@ -444,6 +449,11 @@ func splitGeneratedTokens(t *TokenMetrics) {
 }
 
 func applyObservedStreamingSpeeds(metric *ActivityLogEntry, start, firstWrite, lastWrite time.Time) {
+	start = start.Add(time.Duration(max(0, metric.Tokens.QueueMs)) * time.Millisecond)
+	if firstWrite.Before(start) {
+		// The first write was a loading notification, not an upstream token.
+		return
+	}
 	if metric.Tokens.PromptPerSecond < 0 && firstWrite.After(start) {
 		processedTokens := metric.Tokens.InputTokens
 		if cached := metric.Tokens.CachedTokens; cached >= 0 && cached <= processedTokens {

@@ -598,6 +598,10 @@ func (b *baseRouter) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	// Admission covers Metal sizing, the per-model concurrency limit,
+	// eviction, startup and the upstream health check.
+	stopWait := hint.TrackQueue(req.Context())
+	defer stopWait()
 	if !data.NoAutoload && b.metal != nil && b.processes[data.ModelID] != nil && b.processes[data.ModelID].State() != process.StateReady {
 		if err := b.metal.profile(req.Context(), b.shutdownCtx, data.ModelID); err != nil {
 			swaputil.SendError(w, req, err)
@@ -702,6 +706,7 @@ func (b *baseRouter) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	var resp scheduler.HandlerResp
 	select {
 	case resp = <-hr.Respond:
+		stopWait()
 		// Pass the dispatch error in so it is framed into the stream before
 		// release fences the writer; a nil error just ends the stream.
 		finishLoading(resp.Err)

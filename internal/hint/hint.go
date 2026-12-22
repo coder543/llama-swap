@@ -3,7 +3,10 @@
 // answers it. See README.md.
 package hint
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // Route says which side of llama-swap served a request.
 type Route string
@@ -21,9 +24,26 @@ const (
 // Only the request goroutine writes it, and only before the handler returns,
 // so the reader (after next.ServeHTTP returns) needs no lock.
 type Request struct {
+	Queued   time.Duration // cumulative wait for dispatch, excluding inference
 	Route    Route
 	PeerID   string   // set when Route == RoutePeer
 	Upstream Upstream // Unknown when the layer does not know
+}
+
+// TrackQueue starts timing one admission step. The returned function stops
+// it once, so early returns (including cancellation) can use defer.
+func TrackQueue(ctx context.Context) func() {
+	h := From(ctx)
+	if h == nil {
+		return func() {}
+	}
+	start := time.Now()
+	return func() {
+		if h != nil {
+			h.Queued += time.Since(start)
+			h = nil
+		}
+	}
 }
 
 type contextKey struct{}

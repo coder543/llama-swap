@@ -49,7 +49,7 @@
   import ExportDialog from "./activity-table/ExportDialog.svelte";
   import { buildActivityMarkdown, formatActivityPrompt, formatDrafted, formatPerRound, promptCountHint } from "../lib/activityExport";
   import { elementToPngBlob } from "../lib/tableImage";
-  import { formatDuration, formatSpeed, formatRelativeTime, formatTokenCount } from "../lib/format";
+  import { formatDuration, formatQueue, formatSpeed, formatRelativeTime, formatTokenCount } from "../lib/format";
   import { formatBytes, liveElapsedMs, requestHeader, sessionID } from "../lib/inflight";
   import { mergeColumnVisibility } from "../lib/columnPrefs";
 
@@ -133,7 +133,7 @@
       { id: "drafted", label: "Drafted", defaultVisible: false },
       { id: "draft_acc_per_round", label: "Accepted/Round", defaultVisible: false },
       { id: "draft_per_round", label: "Drafted/Round", defaultVisible: false },
-      { id: "queue_ms", label: "Queue", defaultVisible: false },
+      { id: "queue_ms", label: "Queued", defaultVisible: true },
       { id: "cache_restore_ms", label: "KV restore", defaultVisible: false },
       { id: "prompt_ms", label: "Prefill time", defaultVisible: false },
       { id: "decode_ms", label: "Decode time", defaultVisible: false },
@@ -551,13 +551,10 @@
         accessorKey: "tokens.queue_ms",
         header: () =>
           renderComponent(HeaderLabel, {
-            label: "Queue",
-            tooltip: "time the request waited in the server queue before processing (only gufo reports this)",
+            label: "Queued",
+            tooltip: "Time waiting for a turn, a concurrency slot, or a model to be ready, plus any queue time reported by the backend.",
           }),
-        cell: ({ row }) =>
-          row.original.tokens.queue_ms < 0
-            ? "-"
-            : formatDuration(row.original.tokens.queue_ms, { subSecondMs: true }),
+        cell: ({ row }) => formatQueue(row.original.tokens.queue_ms),
       },
       {
         id: "cache_restore_ms",

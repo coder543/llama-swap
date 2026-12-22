@@ -4,7 +4,7 @@ summary: Use logs, metrics, captures and the Activity view to diagnose requests 
 category: guides
 tags: [operations, logs, metrics, activity, captures, stdout, http, realtime, websocket]
 config_keys: [logLevel, logToStdout, metricsMaxInMemory, captureBuffer, store.path, store.persistCaptures]
-updated: 2026-11-03
+updated: 2026-12-22
 ---
 
 # Observability, storage and Activity
@@ -33,6 +33,22 @@ The graphs use all generated tokens for decode speeds.
 Before upgrading a persistent store, take a SQLite backup. The first start
 reconciles older fork and upstream schemas and builds cached totals. Keep
 the backup if you may need to return to the previous version.
+
+## Reading request time
+
+**Queued** includes time waiting for earlier requests, a concurrency slot,
+model eviction, loading and health checks. Activity adds any queue time
+reported by Gufo or vLLM. Older rows may show only the upstream wait or
+a dash when no queue timing was recorded.
+
+Open a capture’s **Summary** to see the full request time. The bar uses
+reported prefill and decode durations when available. Otherwise it
+estimates them from uncached prompt tokens, generated tokens and their
+respective speeds. If the model reports reasoning, the bar splits decode
+time between reasoning and visible output at the average decode speed.
+The Tokens table shows the same times. **Other** covers elapsed time the
+available measurements cannot explain. The display omits **Queued** and
+**Other** when their durations are less than 0.01 seconds.
 
 ## Hipfire request metrics
 

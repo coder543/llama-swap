@@ -443,7 +443,9 @@ describe("activityCellText", () => {
     expect(activityCellText(row, "draft_per_round")).toBe("2.50");
     expect(activityCellText(row, "prompt_ms")).toBe("7.00s");
     expect(activityCellText(row, "decode_ms")).toBe("9.81s");
-    expect(activityCellText(row, "queue_ms")).toBe("18ms");
+    expect(activityCellText(row, "queue_ms")).toBe("0.02s");
+    expect(activityCellText({ ...row, tokens: { ...row.tokens, queue_ms: 9 } }, "queue_ms")).toBe("-");
+    expect(activityCellText({ ...row, tokens: { ...row.tokens, queue_ms: 10 } }, "queue_ms")).toBe("0.01s");
     expect(activityCellText(row, "cache_restore_ms")).toBe("55ms");
     expect(activityCellText(row, "prompt_speed")).toBe("123.46 t/s");
     expect(activityCellText(row, "gen_speed")).toBe("unknown");
@@ -554,7 +556,7 @@ describe("summaryMarkdown", () => {
     );
   });
 
-  it("keeps reported zero durations distinct from unknown in markdown", () => {
+  it("omits zero queue times and keeps the other reported zero durations in markdown", () => {
     const summary = summarizeActivity([
       entry({
         duration_ms: 500,
@@ -579,7 +581,7 @@ describe("summaryMarkdown", () => {
     const markdown = summaryMarkdown(summary);
     expect(markdown).toContain("| Prefill time | 0.00s |");
     expect(markdown).toContain("| Decode time | 0.00s |");
-    expect(markdown).toContain("| Queue | 0ms |");
+    expect(markdown).toContain("| Queue | - |");
     expect(markdown).toContain("| KV restore | 0ms |");
   });
 

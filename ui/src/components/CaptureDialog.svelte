@@ -4,15 +4,13 @@
   import * as Dialog from "$lib/components/ui/dialog/index.js";
   import * as Tabs from "$lib/components/ui/tabs/index.js";
   import { Trash2 } from "@lucide/svelte";
-  import { formatActivityPrompt } from "../lib/activityExport";
+  import CaptureTiming from "./CaptureTiming.svelte";
   import { copyText } from "../lib/clipboard";
   import { parseSSEChat, type SSEChat } from "../lib/captureSse";
   import {
     formatAbsoluteTime,
     formatDuration,
     formatFileSize,
-    formatSpeed,
-    formatTokenCount,
   } from "../lib/format";
 
   interface Props {
@@ -217,25 +215,6 @@
   let metadataEntries = $derived(
     activity ? Object.entries(activity.metadata || {}) : [],
   );
-  let tokenRows = $derived.by(() => {
-    if (!activity?.tokens) return [];
-    const t = activity.tokens;
-    const rows: [string, string][] = [
-      ["Prompt", formatActivityPrompt(activity)],
-      ["Generated", formatTokenCount(t.generated_tokens)],
-      ["Reasoning", formatTokenCount(t.reasoning_tokens)],
-      ["Output", formatTokenCount(t.output_tokens)],
-    ];
-    // Optional counts are only reported by some servers; the server uses -1
-    // for "not reported", so hide those rows rather than showing a negative.
-    if (t.cache_tokens > 0) rows.push(["Cached", t.cache_tokens.toLocaleString()]);
-    if (t.draft_tokens > 0) rows.push(["Draft", t.draft_tokens.toLocaleString()]);
-    if (t.draft_acc_tokens > 0)
-      rows.push(["Draft accepted", t.draft_acc_tokens.toLocaleString()]);
-    rows.push(["Prefill speed", formatSpeed(t.prompt_per_second)]);
-    rows.push(["Decode speed", formatSpeed(t.tokens_per_second)]);
-    return rows;
-  });
 
   function statusClass(code: number): string {
     if (code >= 500) return "text-destructive";
@@ -351,28 +330,7 @@
               {@render field("Request Path", activity.req_path || "-")}
             </section>
 
-            <section>
-              <div
-                class="mb-1 text-xs font-semibold uppercase tracking-wider text-muted-foreground"
-              >
-                Tokens
-              </div>
-              <div class="rounded-md border border-border">
-                <table class="w-full text-sm">
-                  <tbody>
-                    {#each tokenRows as [label, value]}
-                      <tr class="border-b border-border last:border-0">
-                        <td
-                          class="w-40 px-3 py-1 text-muted-foreground"
-                        >{label}</td
-                        >
-                        <td class="px-3 py-1 font-mono">{value}</td>
-                      </tr>
-                    {/each}
-                  </tbody>
-                </table>
-              </div>
-            </section>
+            <CaptureTiming {activity} />
 
             {#if activity.error_msg}
               <section>
