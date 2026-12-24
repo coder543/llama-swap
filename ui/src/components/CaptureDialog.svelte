@@ -50,7 +50,7 @@
   // see copyText.
   let contentEl = $state<HTMLElement | null>(null);
 
-  type DialogTab = "summary" | "request" | "response";
+  type DialogTab = "summary" | "conversation" | "request" | "response";
   let dialogTab: DialogTab = $state("summary");
 
   type BodyTab = "raw" | "pretty" | "chat";
@@ -304,8 +304,9 @@
         bind:value={dialogTab}
         class="min-h-0 flex-1 overflow-hidden"
       >
-        <Tabs.List variant="line" class="mx-4 mt-2 border-b border-border">
+        <Tabs.List variant="line" class="mx-2 mt-2 border-b border-border sm:mx-4 max-sm:gap-0 max-sm:[&>button]:px-1 max-sm:[&>button]:text-xs">
           <Tabs.Trigger value="summary">Summary</Tabs.Trigger>
+          <Tabs.Trigger value="conversation">Conversation</Tabs.Trigger>
           <Tabs.Trigger value="request">Request</Tabs.Trigger>
           <Tabs.Trigger value="response">Response</Tabs.Trigger>
         </Tabs.List>
@@ -412,6 +413,16 @@
               </table>
             </div>
           </section>
+        </Tabs.Content>
+
+        <Tabs.Content value="conversation" class="flex min-h-0 flex-col overflow-hidden">
+          {#if dialogTab === "conversation"}
+            {#await import("./CaptureConversation.svelte")}
+              <p class="p-4 text-muted-foreground">Loading conversation…</p>
+            {:then view}
+              <view.default model={activity?.model} request={requestBodyRaw} response={responseBodyRaw} />
+            {/await}
+          {/if}
         </Tabs.Content>
 
         <Tabs.Content

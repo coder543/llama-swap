@@ -195,3 +195,87 @@ for (const width of [390, 1280]) {
     }
   });
 }
+
+test("conversation opens at the start of the latest response and expands paired tool results", async ({ page }) => {
+  const messages = [
+    { role: "system", content: "Initial instructions" },
+    { role: "user", content: "previous message\n".repeat(150) },
+    { role: "assistant", tool_calls: [
+      { id: "abc", type: "function", function: { name: "search", arguments: JSON.stringify({ query: "needle".repeat(100) }) } },
+    ] },
+    { role: "tool", tool_call_id: "abc", content: '{"found":true}' },
+  ];
+  const content = "**Latest answer** <img src=/bad> ![image](https://example.invalid/img)\n\n## Details\n\nUse `ls`\n\n1. Directory\n2. File\n\n- Example" + "\n\nMore text".repeat(100);
+  await page.route("**/api/metrics/activity?*", (route) => route.fulfill({ json: {
+    data: [{ id: 9, model: "zeta", timestamp: new Date().toISOString(), src: "test", duration_ms: 1000,
+      has_capture: true, capture_id: "chat", tokens: {input_tokens: 1, generated_tokens: 1, output_tokens: 1,
+        reasoning_tokens: 0, cache_tokens: 0, prompt_per_second: 5, tokens_per_second: 5} }],
+    total: 1, total_pages: 1,
+  } }));
+  await page.route("**/api/captures/chat", (route) => route.fulfill({ json: {
+    id: 9, req_path: "/v1/chat/completions", req_headers: {}, resp_headers: {},
+    req_body: btoa(JSON.stringify({ messages, reasoning_effort: "high" })),
+    resp_body: btoa("data: " + JSON.stringify({choices: [{delta: {content, reasoning_content: "Thinking through the answer"}}]}) + "\n\ndata: [DONE]\n"),
+  } }));
+  await page.goto("/");
+  await page.getByRole("button", {name: "View", exact: true}).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByRole("tab")).toHaveText(["Summary", "Conversation", "Request", "Response"]);
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({width, height: 770});
+    await dialog.getByRole("tab", {name: "Conversation"}).click();
+    const chat = dialog.locator("[data-conversation]");
+    await expect(chat.locator("strong")).toBeInViewport();
+    const offset = await chat.evaluate(el =>
+      el.querySelector("article:last-child")!.getBoundingClientRect().top - el.getBoundingClientRect().top);
+    expect(Math.abs(offset)).toBeLessThan(2);
+    await expect(chat.getByRole("heading", { name: "zeta Reasoning effort · high" })).toBeVisible();
+    await expect(chat.locator("img")).toHaveCount(0);
+    await expect(chat.locator("summary").first()).toContainText('search {"query":"needle');
+    await expect(chat.locator("pre")).toHaveCount(2);
+    await expect(chat.locator("pre").first()).toBeHidden();
+    expect(await chat.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    const reasoning = chat.getByText("Thinking through the answer");
+    await expect(reasoning).toBeHidden();
+    await chat.getByText("Reasoning", { exact: true }).click();
+    await expect(reasoning).toBeVisible();
+    await expect(chat.locator("ol")).toHaveCSS("list-style-type", "decimal");
+    await expect(chat.locator("ul")).toHaveCSS("list-style-type", "disc");
+    await expect(chat.locator("h2")).not.toHaveCSS("margin-top", "0px");
+    await expect(chat.locator("code")).not.toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+    await chat.locator("summary").first().click();
+    await expect(chat.locator("pre").first()).toContainText("needle".repeat(100));
+    await expect(chat.locator("pre").last()).toBeVisible();
+    await expect(chat.locator("pre").last()).toContainText('"found": true');
+    await chat.evaluate(el => el.scrollTop = 0);
+    await expect(chat.getByText("Initial instructions")).toBeInViewport();
+    await dialog.getByRole("tab", {name: "Summary"}).click();
+  }
+});
+
+test("a short tool-only reply leaves the preceding history visible", async ({ page }) => {
+  const messages = [{ role: "user", content: "history\n".repeat(200) }];
+  const tool_calls = ["first", "second"].map(name => ({ id: name, function: { name, arguments: "{}" } }));
+  await page.route("**/api/metrics/activity?*", (route) => route.fulfill({ json: {
+    data: [{ id: 9, model: "zeta", timestamp: new Date().toISOString(), src: "test", duration_ms: 1000,
+      has_capture: true, capture_id: "tools", tokens: { input_tokens: 1, generated_tokens: 1, output_tokens: 1,
+        reasoning_tokens: 0, cache_tokens: 0, prompt_per_second: 5, tokens_per_second: 5 } }],
+    total: 1, total_pages: 1,
+  } }));
+  await page.route("**/api/captures/tools", (route) => route.fulfill({ json: {
+    id: 9, req_path: "/v1/chat/completions", req_headers: {}, resp_headers: {},
+    req_body: btoa(JSON.stringify({ messages })),
+    resp_body: btoa(JSON.stringify({ choices: [{ message: { role: "assistant", tool_calls } }] })),
+  } }));
+  await page.goto("/");
+  await page.getByRole("button", { name: "View", exact: true }).click();
+  await page.getByRole("tab", { name: "Conversation" }).click();
+  const chat = page.locator("[data-conversation]");
+  await expect(chat.locator("summary")).toHaveCount(2);
+  await expect(chat.getByText("zeta")).toBeInViewport();
+  await expect(chat.getByText(/history/)).toBeInViewport();
+  const gap = await chat.evaluate(el =>
+    el.getBoundingClientRect().bottom - el.querySelector("details:last-child")!.getBoundingClientRect().bottom);
+  expect(gap).toBeGreaterThanOrEqual(0);
+  expect(gap).toBeLessThan(30);
+});
