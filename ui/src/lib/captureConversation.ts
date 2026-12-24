@@ -29,92 +29,104 @@ function pretty(value: unknown): string {
 
 // Reassemble streamed choices independently, including interleaved tool
 // arguments. Responses sends complete snapshots as well as deltas.
-function stream(body: string): unknown[] {
+function createStream() {
   const choices = new Map<number, RecordValue>();
   const blocks = new Map<number | string, RecordValue>();
   let final: unknown[] = [];
   const errors: unknown[] = [];
-  for (const line of body.split("\n")) {
-    if (!line.trimStart().startsWith("data:")) continue;
-    const envelope = obj(parse(line.trimStart().slice(5).trim()));
-    const event = obj(envelope.data ?? envelope);
-    const type = str(event.type ?? envelope.event ?? envelope.type);
-    if (event.error) errors.push({role: "error", content: pretty(event.error)});
-    for (const [i, raw] of list(event.choices).entries()) {
-      const c = obj(raw);
-      const index = indexOf(c.index, i);
-      const delta = obj(c.delta ?? c.message);
-      const msg = choices.get(index) ?? {role: "assistant", tool_calls: []};
-      msg.content = str(msg.content) + str(delta.content ?? c.text ?? delta.refusal);
-      msg.reasoning = str(msg.reasoning) + str(delta.reasoning_content ?? delta.reasoning);
-      const calls = list(msg.tool_calls);
-      const fragments = delta.function_call ? [{function: delta.function_call}] : list(delta.tool_calls);
-      for (const [j, fragment] of fragments.entries()) {
-        const call = obj(fragment);
-        const slot = indexOf(call.index, j);
-        if (slot > 10000) continue;
-        const old = obj(calls[slot]);
-        const fn = obj(call.function);
-        calls[slot] = {
-          id: call.id ?? old.id,
-          type: "function",
-          function: {
-            name: str(obj(old.function).name) + str(fn.name),
-            arguments: str(obj(old.function).arguments) + str(fn.arguments),
-          },
-        };
+  return (body: string): unknown[] => {
+    for (const line of body.split("\n")) {
+      if (!line.trimStart().startsWith("data:")) continue;
+      const envelope = obj(parse(line.trimStart().slice(5).trim()));
+      const event = obj(envelope.data ?? envelope);
+      const type = str(event.type ?? envelope.event ?? envelope.type);
+      if (event.error) errors.push({role: "error", content: pretty(event.error)});
+      for (const [i, raw] of list(event.choices).entries()) {
+        const c = obj(raw);
+        const index = indexOf(c.index, i);
+        const delta = obj(c.delta ?? c.message);
+        const msg = choices.get(index) ?? {role: "assistant", tool_calls: []};
+        msg.content = str(msg.content) + str(delta.content ?? c.text ?? delta.refusal);
+        msg.reasoning = str(msg.reasoning) + str(delta.reasoning_content ?? delta.reasoning);
+        const calls = list(msg.tool_calls);
+        const fragments = delta.function_call ? [{function: delta.function_call}] : list(delta.tool_calls);
+        for (const [j, fragment] of fragments.entries()) {
+          const call = obj(fragment);
+          const slot = indexOf(call.index, j);
+          if (slot > 10000) continue;
+          const old = obj(calls[slot]);
+          const fn = obj(call.function);
+          calls[slot] = {
+            id: call.id ?? old.id,
+            type: "function",
+            function: {
+              name: str(obj(old.function).name) + str(fn.name),
+              arguments: str(obj(old.function).arguments) + str(fn.arguments),
+            },
+          };
+        }
+        choices.set(index, msg);
       }
-      choices.set(index, msg);
-    }
 
-    const key = event.output_index ?? event.index;
-    const index = key === undefined ? str(event.item_id ?? obj(event.item).id) || 0 : indexOf(key, 0);
-    const block = blocks.get(index) ?? {};
-    if (type === "content_block_start") blocks.set(index, obj(event.content_block));
-    if (type === "content_block_delta") {
-      const delta = obj(event.delta);
-      if (delta.partial_json !== undefined) block.arguments = str(block.arguments) + str(delta.partial_json);
-      if (delta.text !== undefined) block.text = str(block.text) + str(delta.text);
-      if (delta.thinking !== undefined) block.thinking = str(block.thinking) + str(delta.thinking);
-      blocks.set(index, block);
+      const key = event.output_index ?? event.index;
+      const index = key === undefined ? str(event.item_id ?? obj(event.item).id) || 0 : indexOf(key, 0);
+      const block = blocks.get(index) ?? {};
+      if (type === "content_block_start") blocks.set(index, obj(event.content_block));
+      if (type === "content_block_delta") {
+        const delta = obj(event.delta);
+        if (delta.partial_json !== undefined) block.arguments = str(block.arguments) + str(delta.partial_json);
+        if (delta.text !== undefined) block.text = str(block.text) + str(delta.text);
+        if (delta.thinking !== undefined) block.thinking = str(block.thinking) + str(delta.thinking);
+        blocks.set(index, block);
+      }
+      if (type === "response.output_item.added" || type === "response.output_item.done") {
+        blocks.set(index, obj(event.item));
+      }
+      if (type === "response.function_call_arguments.delta") {
+        block.type = "function_call";
+        block.arguments = str(block.arguments) + str(event.delta);
+        blocks.set(index, block);
+      }
+      if (type === "response.function_call_arguments.done") {
+        block.arguments = event.arguments;
+        blocks.set(index, block);
+      }
+      if (/^response\.(output_text|reasoning_text|reasoning_summary_text)\.(delta|done)$/.test(type)) {
+        const field = type.includes("reasoning") ? "thinking" : "text";
+        block[field] = type.endsWith(".done") ? event.text : str(block[field]) + str(event.delta);
+        blocks.set(index, block);
+      }
+      const output = list(obj(event.response).output);
+      if (output.length) final = output;
     }
-    if (type === "response.output_item.added" || type === "response.output_item.done") {
-      blocks.set(index, obj(event.item));
-    }
-    if (type === "response.function_call_arguments.delta") {
-      block.type = "function_call";
-      block.arguments = str(block.arguments) + str(event.delta);
-      blocks.set(index, block);
-    }
-    if (type === "response.function_call_arguments.done") {
-      block.arguments = event.arguments;
-      blocks.set(index, block);
-    }
-    if (/^response\.(output_text|reasoning_text|reasoning_summary_text)\.(delta|done)$/.test(type)) {
-      const field = type.includes("reasoning") ? "thinking" : "text";
-      block[field] = type.endsWith(".done") ? event.text : str(block[field]) + str(event.delta);
-      blocks.set(index, block);
-    }
-    const output = list(obj(event.response).output);
-    if (output.length) final = output;
-  }
-  return [...choices.values(), ...(final.length ? final : [...blocks.values()]), ...errors];
+    return [...choices.values(), ...(final.length ? final : [...blocks.values()]), ...errors];
+  };
 }
 
 export function captureConversation(request: string, response: string): Turn[] {
-  try {
-    return readConversation(request, response);
-  } catch {
-    // Even a deeply nested or malformed payload must leave the raw tabs usable.
-    return [{role: "request", text: request}, {role: "response", text: response}];
-  }
+  return createConversation(request)(response);
 }
 
-function readConversation(request: string, response: string): Turn[] {
+// Bind one request to one append-only response. Preserve the history and
+// consume complete SSE lines once, even across partial network frames.
+export function createConversation(request: string) {
+  let read: ReturnType<typeof readConversation> | undefined;
+  return (response: string, streaming = false): Turn[] => {
+    try {
+      read ??= readConversation(request);
+      return read(response, streaming);
+    } catch {
+      read = undefined;
+      return [{role: "request", text: request}, {role: "response", text: response}];
+    }
+  };
+}
+
+function readConversation(request: string) {
   const req = obj(parse(request));
   const model = str(req.model);
   const effort = str(req.reasoning_effort) || str(obj(req.reasoning).effort);
-  const turns: Turn[] = [];
+  let turns: Turn[] = [];
   const pending = new Map<string, NonNullable<Turn["call"]>>();
   function add(role: string, text: string) {
     if (!text) return;
@@ -173,28 +185,37 @@ function readConversation(request: string, response: string): Turn[] {
   else if (input != null) item(input, "user");
   else if (request) add("request", pretty(request));
 
-  const start = turns.length;
-  if (/^\s*data:/m.test(response)) {
-    for (const message of stream(response)) item(message, "assistant");
-  } else if (response) {
-    const res = obj(parse(response));
-    for (const c of list(res.choices)) item(obj(c).message ?? obj(c).text ?? c, "assistant");
-    for (const output of list(res.output)) item(output, "assistant");
-    if (res.content != null) item(res, "assistant");
-    if (res.error) add("error", pretty(res.error));
-    if (turns.length === start) add("assistant", str(res.output_text) || pretty(response));
-  }
-  if (turns.length === start && response) add("response", response);
-  // The request settings describe this reply, not the submitted history.
-  const reply = turns.slice(start);
-  const headings = reply.filter(t => t.role === "assistant");
-  if (!headings.length) {
-    const fallback = reply.find(t => t.call || t.role === "reasoning");
-    if (fallback) headings.push(fallback);
-  }
-  for (const turn of headings) {
-    turn.model = model;
-    turn.effort = effort;
-  }
-  return turns;
+  const history = turns;
+  const stream = createStream();
+  let offset = 0;
+  return (response: string, streaming: boolean) => {
+    turns = history.slice();
+    pending.clear();
+    const start = turns.length;
+    if (/^\s*data:/m.test(response)) {
+      const end = streaming ? response.lastIndexOf("\n") + 1 : response.length;
+      for (const message of stream(response.slice(offset, end))) item(message, "assistant");
+      offset = end;
+    } else if (response) {
+      const res = obj(parse(response));
+      for (const c of list(res.choices)) item(obj(c).message ?? obj(c).text ?? c, "assistant");
+      for (const output of list(res.output)) item(output, "assistant");
+      if (res.content != null) item(res, "assistant");
+      if (res.error) add("error", pretty(res.error));
+      if (turns.length === start) add("assistant", str(res.output_text) || pretty(response));
+    }
+    if (!streaming && turns.length === start && response) add("response", response);
+    // The request settings describe this reply, not the submitted history.
+    const reply = turns.slice(start);
+    const headings = reply.filter(t => t.role === "assistant");
+    if (!headings.length) {
+      const fallback = reply.find(t => t.call || t.role === "reasoning");
+      if (fallback) headings.push(fallback);
+    }
+    for (const turn of headings) {
+      turn.model = model;
+      turn.effort = effort;
+    }
+    return turns;
+  };
 }

@@ -59,7 +59,8 @@ func CreateMetricsMiddleware(mm *metricsMonitor, cfg config.Config) chain.Middle
 			cf := captureFieldsFor(checkPath)
 			var reqBody []byte
 			var reqHeaders map[string]string
-			if mm.enableCaptures && !canSkipCaptures(r) {
+			captureEnabled := mm.enableCaptures && !canSkipCaptures(r)
+			if captureEnabled {
 				if cf&captureReqBody != 0 && r.Body != nil {
 					if strings.HasPrefix(r.URL.Path, "/upstream/") {
 						reqBody, err = bufferPassthroughBody(r, cfg.MaxRequestBodyBytes())
@@ -107,6 +108,22 @@ func CreateMetricsMiddleware(mm *metricsMonitor, cfg config.Config) chain.Middle
 					// have been transferred to the tokenizer worker.
 					defer func() { recorder.lease.Release() }()
 				}
+			}
+			if tracked, ok := w.(*inflightResponseWriter); ok && captureEnabled && !websocket {
+				recorder.live = &liveCapture{
+					activity: ActivityLogEntry{
+						Model: data.ModelID, Task: string(task), Src: activitySource(r),
+						Timestamp: recorder.start, ReqPath: checkPath,
+						Tokens: TokenMetrics{
+							InputTokens: -1, CachedTokens: -1, GeneratedTokens: -1, ReasoningTokens: -1, OutputTokens: -1,
+							PromptMs: -1, DecodeMs: -1, QueueMs: -1, CacheRestoreMs: -1, PromptPerSecond: -1, TokensPerSecond: -1,
+						},
+					},
+					fields: cf, done: make(chan struct{}),
+					request: ReqRespCapture{ReqPath: checkPath, ReqHeaders: reqHeaders, ReqBody: reqBody},
+				}
+				defer recorder.live.end() // also wake viewers on an upstream abort
+				tracked.attachCapture(recorder.live)
 			}
 			// For a websocket this returns when the session ends.
 			next.ServeHTTP(recorder, r)

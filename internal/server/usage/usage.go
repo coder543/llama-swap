@@ -94,25 +94,11 @@ func Extract(u hint.Upstream, path, contentType string, body []byte, start time.
 		return Usage{}, nil
 	}
 	p := extractorFor(u).newParser(path, start)
-	// Responses events may wrap both usage and backend-specific timings.
-	// Feed inner events first so an outer timing block takes precedence.
-	feed := func(event gjson.Result) {
-		if data := event.Get("data"); data.IsObject() {
-			if response := data.Get("response"); response.IsObject() {
-				p.event(response)
-			}
-			p.event(data)
-		}
-		if response := event.Get("response"); response.IsObject() {
-			p.event(response)
-		}
-		p.event(event)
-	}
 
 	if mediaType == "text/event-stream" {
 		forEachSSEData(body, func(data []byte) {
 			if gjson.ValidBytes(data) {
-				feed(gjson.ParseBytes(data))
+				feedEvent(p, gjson.ParseBytes(data))
 			}
 		})
 		usage := p.usage()
@@ -126,7 +112,7 @@ func Extract(u hint.Upstream, path, contentType string, body []byte, start time.
 		return Usage{}, fmt.Errorf("invalid JSON in response body")
 	}
 	parsed := gjson.ParseBytes(body)
-	feed(parsed)
+	feedEvent(p, parsed)
 	usage := p.usage()
 	// A non-streaming response with a usage object counts as reported even
 	// when it names no token field the extractor recognizes.
@@ -134,6 +120,35 @@ func Extract(u hint.Upstream, path, contentType string, body []byte, start time.
 		usage.Found = true
 	}
 	return usage, nil
+}
+
+// Responses events may wrap both usage and backend-specific timings.
+// Feed inner events first so an outer timing block takes precedence.
+func feedEvent(p usageParser, event gjson.Result) {
+	if data := event.Get("data"); data.IsObject() {
+		if response := data.Get("response"); response.IsObject() {
+			p.event(response)
+		}
+		p.event(data)
+	}
+	if response := event.Get("response"); response.IsObject() {
+		p.event(response)
+	}
+	p.event(event)
+}
+
+// NewStreamProgress creates an incremental observer for a live viewer.
+// Each input must contain complete SSE lines; usage can span multiple events.
+func NewStreamProgress(path string, start time.Time) func([]byte) Usage {
+	p := extractorFor(hint.Unknown).newParser(path, start)
+	return func(lines []byte) Usage {
+		forEachSSEData(lines, func(data []byte) {
+			if (bytes.Contains(data, []byte(`"usage"`)) || bytes.Contains(data, []byte(`"timings"`))) && gjson.ValidBytes(data) {
+				feedEvent(p, gjson.ParseBytes(data))
+			}
+		})
+		return p.usage()
+	}
 }
 
 // forEachSSEData calls fn with the payload of every non-empty data: line in

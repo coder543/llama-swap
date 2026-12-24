@@ -330,6 +330,9 @@ func (mp *metricsMonitor) recordRealtime(modelID string, task hint.Task, r *http
 // of inference, from the metered route table.
 func (mp *metricsMonitor) record(modelID string, task hint.Task, r *http.Request, recorder *responseBodyCopier, cf captureFields, reqBody []byte, reqHeaders map[string]string) {
 	tm, upstream := mp.newEntry(modelID, task, r, recorder)
+	if recorder.live != nil {
+		defer func() { recorder.live.finish(tm) }()
+	}
 
 	queueAndEmit := func() {
 		recorder.lease.Release()
@@ -387,6 +390,9 @@ func (mp *metricsMonitor) record(modelID string, task hint.Task, r *http.Request
 			return
 		}
 		body = decoded
+		if recorder.live != nil && recorder.live.fields&captureRespBody != 0 {
+			recorder.live.publish(body)
+		}
 	}
 
 	isStreaming := strings.Contains(recorder.Header().Get("Content-Type"), "text/event-stream")
@@ -604,6 +610,7 @@ func filterAcceptEncoding(acceptEncoding string) string {
 // responseBodyCopier tees the upstream response to the client while buffering
 // it for metrics parsing. Status defaults to 200 until WriteHeader is called.
 type responseBodyCopier struct {
+	live *liveCapture
 	http.ResponseWriter
 	body                      *bytes.Buffer
 	tee                       io.Writer
@@ -646,7 +653,11 @@ func (w *responseBodyCopier) Write(b []byte) (int, error) {
 		w.firstWrite = now
 	}
 	w.lastWrite = now
-	return w.tee.Write(b)
+	n, err := w.tee.Write(b)
+	if w.live != nil && !w.live.compressed && w.live.fields&captureRespBody != 0 && w.status == http.StatusOK {
+		w.live.publish(w.body.Bytes())
+	}
+	return n, err
 }
 
 func (w *responseBodyCopier) WriteHeader(statusCode int) {
@@ -663,6 +674,9 @@ func (w *responseBodyCopier) WriteHeader(statusCode int) {
 	w.status = statusCode
 	w.promptTimingIncludesCache = w.Header().Get(promptTimingIncludesCacheHeader) == "1"
 	w.Header().Del(promptTimingIncludesCacheHeader)
+	if w.live != nil {
+		w.live.startResponse(statusCode, w.Header())
+	}
 	w.ResponseWriter.WriteHeader(statusCode)
 }
 

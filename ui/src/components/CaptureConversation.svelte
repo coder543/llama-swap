@@ -1,15 +1,16 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import { ChevronRight, Wrench } from "@lucide/svelte";
   import { unified } from "unified";
   import remarkParse from "remark-parse";
   import remarkGfm from "remark-gfm";
   import remarkRehype from "remark-rehype";
   import rehypeStringify from "rehype-stringify";
-  import { captureConversation } from "../lib/captureConversation";
+  import { createConversation, type Turn } from "../lib/captureConversation";
 
-  let { request, response, model }: { request: string; response: string; model?: string } = $props();
-  let turns = $derived(captureConversation(request, response));
+  let { request, response, model, streaming = false }: { request: string; response: string; model?: string; streaming?: boolean } = $props();
+  let conversation = $derived(createConversation(request));
+  let turns = $derived(conversation(response, streaming));
   let scroll: HTMLDivElement;
 
   // Captured responses are untrusted. Keep HTML, links and images inert.
@@ -23,10 +24,23 @@
     },
   }).use(rehypeStringify);
 
-  function render(text: string) {
-    try { return String(markdown.processSync(text)); }
+  const rendered = new WeakMap<Turn, string>();
+  function render(turn: Turn) {
+    try {
+      const html = rendered.get(turn) ?? String(markdown.processSync(turn.text));
+      rendered.set(turn, html);
+      return html;
+    }
     catch { return ""; }
   }
+
+  // Follow new text only while the reader is already at the end.
+  $effect.pre(() => {
+    void response;
+    if (streaming && scroll && scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 24) {
+      tick().then(() => { if (scroll) scroll.scrollTop = scroll.scrollHeight; });
+    }
+  });
 
   onMount(() => {
     const body = scroll.firstElementChild as HTMLElement;
@@ -81,7 +95,7 @@
           <div class="border-t border-border px-4 py-3 text-foreground leading-6 whitespace-pre-wrap [overflow-wrap:anywhere]">{turn.text}</div>
         </details>
       {:else}
-        {@const html = turn.role === "assistant" ? render(turn.text) : ""}
+        {@const html = turn.role === "assistant" ? render(turn) : ""}
         <article class={turn.role === "user"
           ? "ml-auto w-fit max-w-[95%] rounded-xl bg-primary/10 px-4 py-3 sm:max-w-[85%]"
           : turn.role === "assistant" ? "px-1" : "border-l-2 border-border pl-3 text-muted-foreground"}>

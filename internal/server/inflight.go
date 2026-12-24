@@ -61,6 +61,7 @@ type inflightTracker struct {
 }
 
 type inflightRequest struct {
+	live        *liveCapture
 	entry       swaputil.InflightRequestEntry
 	cancel      context.CancelFunc
 	lastEmitted time.Time

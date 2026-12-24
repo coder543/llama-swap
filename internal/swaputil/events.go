@@ -79,6 +79,7 @@ func (e InFlightRequestsEvent) Type() uint32 {
 }
 
 type InflightRequestEntry struct {
+	Viewable    bool              `json:"viewable,omitempty"`
 	ID          string            `json:"id"`
 	Timestamp   time.Time         `json:"timestamp"`
 	Model       string            `json:"model"`

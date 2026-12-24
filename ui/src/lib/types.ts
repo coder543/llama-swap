@@ -165,6 +165,7 @@ export interface LogData {
 }
 
 export interface InflightRequestEntry {
+  viewable?: boolean;
   id: string;
   timestamp: string;
   model: string;

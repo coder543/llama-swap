@@ -211,3 +211,11 @@ func TestUsage_UnknownTimingDefaults(t *testing.T) {
 		})
 	}
 }
+
+func TestUsage_StreamProgress(t *testing.T) {
+	observe := NewStreamProgress("/v1/messages", time.Now())
+	observe([]byte("data: {\"message\":{\"usage\":{\"input_tokens\":9}}}\n"))
+	u := observe([]byte("data: {\"usage\":{\"output_tokens\":3}}\n"))
+	require.Equal(t, 9, u.Tokens.InputTokens)
+	require.Equal(t, 3, u.Tokens.OutputTokens)
+}

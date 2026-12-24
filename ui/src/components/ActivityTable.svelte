@@ -5,6 +5,7 @@
   import { flip } from "svelte/animate";
   import { tick } from "svelte";
   import { SvelteSet } from "svelte/reactivity";
+  import LiveCapture from "./LiveCapture.svelte";
   import CaptureDialog from "./CaptureDialog.svelte";
   import {
     type ColumnDef,
@@ -212,7 +213,8 @@
       { id: "identity", label: "Address", defaultVisible: true },
       { id: "user_agent", label: "User Agent", defaultVisible: true },
       { id: "session_id", label: "Session ID", defaultVisible: true },
-      { id: "bytes_received", label: "Bytes Received", defaultVisible: true }
+      { id: "bytes_received", label: "Bytes Received", defaultVisible: true },
+      { id: "capture", label: "Capture", defaultVisible: true }
     );
     return cols;
   }
@@ -277,6 +279,7 @@
   let inflightOpen = $state($storedInflightOpen);
   let filterOpen = $state($storedFilterOpen);
 
+  let liveRequest = $state<InflightRequestEntry | null>(null);
   let selectedCapture = $state<ReqRespCapture | null>(null);
   let selectedActivity = $state<ActivityLogEntry | null>(null);
   let dialogOpen = $state(false);
@@ -940,6 +943,9 @@
                     >
                       <CircleX class="size-4" />
                     </Button>
+                  {:else if columnId === "capture"}
+                    <ViewCaptureButton hasCapture={!!request.viewable} loading={false}
+                      onclick={() => liveRequest = request} />
                   {:else if columnId === "elapsed"}
                     <span class="font-mono text-xs tabular-nums">
                       {formatInflightElapsed(request, inflightNowMs)}
@@ -1180,6 +1186,10 @@
     {/if}
   </Card.Content>
 </Card.Root>
+
+{#if liveRequest}
+  <LiveCapture request={liveRequest} onclose={() => liveRequest = null} />
+{/if}
 
 <CaptureDialog
   capture={selectedCapture}

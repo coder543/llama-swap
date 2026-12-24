@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { tick } from "svelte";
+  import { createConversation } from "../lib/captureConversation";
   import type { ActivityLogEntry, ReqRespCapture } from "../lib/types";
   import { Button } from "$lib/components/ui/button/index.js";
   import * as Dialog from "$lib/components/ui/dialog/index.js";
@@ -17,13 +19,14 @@
     capture: ReqRespCapture | null;
     /** The activity row the capture belongs to; shown on the Summary tab. */
     activity?: ActivityLogEntry | null;
+    live?: { id: string; status: string; response: string; bytes: number; finished: boolean };
     open: boolean;
     onclose: () => void;
     /** Deletes the capture; the dialog shows its error if it throws. */
     ondelete?: () => Promise<void>;
   }
 
-  let { capture, activity = null, open, onclose, ondelete }: Props = $props();
+  let { capture, live, activity = null, open, onclose, ondelete }: Props = $props();
 
   let confirmingDelete = $state(false);
   let deleting = $state(false);
@@ -66,15 +69,15 @@
       confirmingDelete = false;
       deleting = false;
       deleteError = "";
-      const reqCt = getContentType(capture.req_headers);
-      const respCt = getContentType(capture.resp_headers);
-      reqBodyTab = reqCt.includes("json") ? "pretty" : "raw";
-      respBodyTab = respCt.includes("text/event-stream")
-        ? "chat"
-        : respCt.includes("json")
-          ? "pretty"
-          : "raw";
     }
+  });
+
+  // Headers can arrive after the viewer has already switched tabs.
+  $effect(() => {
+    reqBodyTab = isRequestJson ? "pretty" : "raw";
+  });
+  $effect(() => {
+    respBodyTab = isSSE ? "chat" : isResponseJson ? "pretty" : "raw";
   });
 
   function decodeBody(body: string | null | undefined): string {
@@ -184,7 +187,7 @@
 
   let responseBodyRaw = $derived.by(() => {
     if (!capture) return "";
-    return decodeBody(capture.resp_body);
+    return live?.response ?? decodeBody(capture.resp_body);
   });
 
   let responseBodyPretty = $derived.by(() => {
@@ -192,9 +195,24 @@
     return formatJson(responseBodyRaw);
   });
 
+  let responsePane = $state<HTMLElement | null>(null);
+  $effect.pre(() => {
+    const pane = responsePane;
+    if (!live?.response || !pane || pane.scrollHeight - pane.scrollTop - pane.clientHeight > 24) return;
+    tick().then(() => { pane.scrollTop = pane.scrollHeight; });
+  });
+
+  const streamedReply = createConversation("");
   let sseChat = $derived.by(() => {
     if (!isSSE || !responseBodyRaw)
       return { reasoning: "", content: "" } as SSEChat;
+    if (live) {
+      const turns = streamedReply(responseBodyRaw, !live.finished);
+      return {
+        reasoning: turns.filter(t => t.role === "reasoning").map(t => t.text).join("\n"),
+        content: turns.filter(t => t.role !== "reasoning").map(t => t.call?.details ?? t.text).join("\n"),
+      };
+    }
     return parseSSEChat(responseBodyRaw);
   });
 
@@ -210,7 +228,7 @@
     capture ? base64ByteLength(capture.req_body) : 0,
   );
   let respBodySize = $derived(
-    capture ? base64ByteLength(capture.resp_body) : 0,
+    live?.bytes ?? (capture ? base64ByteLength(capture.resp_body) : 0),
   );
   let metadataEntries = $derived(
     activity ? Object.entries(activity.metadata || {}) : [],
@@ -273,7 +291,9 @@
       <Dialog.Header class="border-b border-border px-4 py-3">
         <div class="flex flex-wrap items-center gap-2 pr-8">
           <Dialog.Title class="text-lg font-bold">
-            Capture #{capture.id}{#if capture.req_path}
+            {#if live && !capture.id}Request #{live.id}{:else}Capture #{capture.id}{/if}
+            {#if live}<span class="ml-2 text-sm font-medium text-primary">{live.status}</span>{/if}
+            {#if capture.req_path}
               <span class="font-mono text-base font-normal text-muted-foreground">{capture.req_path}</span>{/if}
           </Dialog.Title>
           {#if ondelete}
@@ -323,7 +343,7 @@
               {@render field("Task", activity.task || "-")}
               {@render field(
                 "Status",
-                String(activity.resp_status_code),
+                activity.resp_status_code ? String(activity.resp_status_code) : "Pending",
                 statusClass(activity.resp_status_code),
               )}
               {@render field("Duration", formatDuration(activity.duration_ms))}
@@ -374,7 +394,7 @@
             {/if}
           {:else}
             <p class="text-sm text-muted-foreground">
-              No activity record is available for this capture.
+              {live ? live.status : "No activity record is available for this capture."}
             </p>
           {/if}
 
@@ -389,7 +409,7 @@
                 <tbody>
                   <tr class="border-b border-border last:border-0">
                     <td class="w-40 px-3 py-1 text-muted-foreground">ID</td>
-                    <td class="px-3 py-1 font-mono">{capture.id}</td>
+                    <td class="px-3 py-1 font-mono">{capture.id || live?.id}</td>
                   </tr>
                   <tr class="border-b border-border last:border-0">
                     <td class="w-40 px-3 py-1 text-muted-foreground">
@@ -420,7 +440,7 @@
             {#await import("./CaptureConversation.svelte")}
               <p class="p-4 text-muted-foreground">Loading conversation…</p>
             {:then view}
-              <view.default model={activity?.model} request={requestBodyRaw} response={responseBodyRaw} />
+              <view.default streaming={!!live && !live.finished} model={activity?.model} request={requestBodyRaw} response={responseBodyRaw} />
             {/await}
           {/if}
         </Tabs.Content>
@@ -491,6 +511,7 @@
 
         <Tabs.Content
           value="response"
+          bind:ref={responsePane}
           class="min-h-0 overflow-y-auto p-4 space-y-4"
         >
           <section>
@@ -501,7 +522,7 @@
             </div>
             <div class="rounded-md border border-border bg-background p-3 font-mono">
               <span class={statusClass(activity?.resp_status_code ?? 0)}>
-                {activity ? activity.resp_status_code : "—"}
+                {activity?.resp_status_code || "Pending"}
               </span>
               {#if activity?.duration_ms != null}
                 <span class="text-muted-foreground">

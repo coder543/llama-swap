@@ -630,6 +630,7 @@ func (s *Server) routes() {
 	rt.handleFunc("POST /api/models/resume/{model...}", grant.Operator, s.handleAPIResume)
 	rt.handleFunc("GET /api/profiles", grant.Operator, s.handleAPIProfiles)
 	rt.handleFunc("PUT /api/profiles/active", grant.Operator, s.handleAPIActiveProfile)
+	rt.handleFunc("GET /api/inflight/{id}/capture", grant.Operator, s.handleLiveCapture)
 	rt.handleFunc("POST /api/inflight/{id}/cancel", grant.Operator, s.handleAPICancelInflight)
 	rt.handleFunc("GET /api/events", grant.Operator, s.handleAPIEvents)
 	rt.handleFunc("GET /api/events/logs", grant.Operator, s.handleAPILogEvents)

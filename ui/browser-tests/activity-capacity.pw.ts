@@ -279,3 +279,80 @@ test("a short tool-only reply leaves the preceding history visible", async ({ pa
   expect(gap).toBeGreaterThanOrEqual(0);
   expect(gap).toBeLessThan(30);
 });
+
+test("in-flight View streams into the selected tab and finishes on the same capture", async ({ page }) => {
+  await page.addInitScript(() => {
+    const previous = window.fetch;
+    window.fetch = (input, init) => {
+      if (input !== "/api/inflight/42/capture") return previous(input, init);
+      return Promise.resolve(new Response(new ReadableStream({
+        start(controller) {
+          const activity = {
+            id: 0, req_path: "/v1/chat/completions", model: "zeta", src: "client",
+            duration_ms: 500, timestamp: new Date().toISOString(), resp_status_code: 0,
+            tokens: { input_tokens: 1, generated_tokens: 1, output_tokens: 1, reasoning_tokens: 0,
+              cache_tokens: 0, prompt_per_second: 2, tokens_per_second: 2 },
+          };
+          function send(value: object) {
+            controller.enqueue(new TextEncoder().encode(JSON.stringify({ activity, ...value }) + "\n"));
+          }
+          send({ request: { req_headers: {"Content-Type":"application/json"},
+            req_body: btoa(JSON.stringify({messages:[{role:"user",content:"test prompt"}]})) } });
+          window.addEventListener("send-delta", (e) => {
+            const content = (e as CustomEvent<string>).detail;
+            const done = content === "done";
+            activity.resp_status_code = 200;
+            activity.duration_ms += 1000;
+            if (done) activity.id = 78;
+            send({ done, headers: {"Content-Type":"text/event-stream"},
+              delta: btoa("data: " + JSON.stringify({choices:[{delta:{content}}]}) + "\n\n") });
+            if (done) controller.close();
+          });
+        },
+      })));
+    };
+  });
+  // Supply both the row and an update that removes it while the dialog is open.
+  await page.addInitScript(() => {
+    const previous = window.fetch;
+    window.fetch = (input, init) => {
+      if (input !== "/api/events") return previous(input, init);
+      return Promise.resolve(new Response(new ReadableStream({
+        start(controller) {
+          const emit = (data: object) => controller.enqueue(new TextEncoder().encode(
+            "data: " + JSON.stringify({type:"inflight",data:JSON.stringify(data)}) + "\n\n"));
+          emit({operation:"snapshot", requests:[{
+            id:"42", viewable:true, model:"zeta", req_path:"/v1/chat/completions", method:"POST",
+            timestamp:new Date().toISOString(), elapsed_ms:100, req_headers:{}, remote_ip:"client", resp_bytes:0,
+          }]});
+          window.addEventListener("remove-row", () => emit({operation:"remove",id:"42"}));
+        },
+      }), {headers:{"Content-Type":"text/event-stream"}}));
+    };
+  });
+  const send = (text: string) => page.evaluate(detail =>
+    window.dispatchEvent(new CustomEvent("send-delta", {detail})), text);
+  await page.goto("/");
+  await page.getByRole("button", { name:"View", exact:true }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("Waiting for response");
+  await dialog.getByRole("tab", { name:"Request" }).click();
+  await expect(dialog).toContainText("test prompt");
+  await dialog.getByRole("tab", { name:"Conversation" }).click();
+  await send("hello ");
+  await expect(dialog.locator("[data-conversation]")).toContainText("hello");
+  await send("world ");
+  await expect(dialog.locator("[data-conversation]")).toContainText("hello world");
+  await dialog.getByRole("tab", { name:"Response" }).click();
+  await expect(dialog).toContainText("hello world");
+  await dialog.getByRole("button", {name:"Raw", exact:true}).click();
+  await send("more ");
+  await expect(dialog).toContainText("delta");
+  await expect(dialog).toContainText("more");
+  await page.evaluate(() => window.dispatchEvent(new Event("remove-row")));
+  await send("done");
+  await expect(dialog).toContainText("Capture #78");
+  await expect(dialog).toContainText("done");
+  await dialog.getByRole("tab", { name:"Summary" }).click();
+  await expect(dialog).toContainText("4.50s");
+});

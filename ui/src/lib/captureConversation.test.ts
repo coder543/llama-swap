@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { captureConversation } from "./captureConversation";
+import { captureConversation, createConversation } from "./captureConversation";
 
 const stream = (...values: unknown[]) => values.map(v => "data: " + JSON.stringify(v)).join("\n\n");
 
@@ -70,4 +70,17 @@ it("attributes a reasoning-only response without relabeling submitted history", 
   expect(history.effort).toBeUndefined();
   expect(reply.model).toBe("model-id");
   expect(reply.effort).toBe("low");
+});
+
+it("reuses history while consuming incomplete and repeated stream snapshots", () => {
+  const read = createConversation('{"messages":[{"role":"user","content":"prompt"}]}');
+  const chunk = (content: string) => stream({choices: [{delta: {content}}]});
+  const partial = chunk("hi") + "\n" + chunk("!").slice(0, 12);
+  const history = read("", true)[0];
+  expect(read(partial, true)[1].text).toBe("hi");
+  const full = chunk("hi") + "\n" + chunk("!");
+  const turns = read(full);
+  expect(turns[0]).toBe(history);
+  expect(turns[1].text).toBe("hi!");
+  expect(read(full)[1].text).toBe("hi!");
 });
